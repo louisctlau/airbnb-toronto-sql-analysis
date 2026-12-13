@@ -1,5 +1,5 @@
 -- ============================================================================
--- 04_calendar_analysis.sql — Real occupancy from calendar data
+-- 04_calendar_analysis.sql — Calendar unavailability from calendar data
 -- ============================================================================
 -- Run from the project root:
 --     sqlite3 data/airbnb_toronto_2026_08.db < sql/04_calendar_analysis.sql
@@ -11,43 +11,44 @@
 -- NOTE: this release has no price columns in calendar.csv, so all price
 -- questions use the listings snapshot.
 --
--- Caveat: unavailable ('f') days mix true bookings with host blocks /
--- seasonal unavailability — "occupancy" here is non-availability, the best
--- forward-looking proxy available.
+-- Caveat: unavailable ('f') days mix bookings with host blocks /
+-- seasonal unavailability — every figure here is calendar
+-- unavailability, an upper bound on occupancy, not booked occupancy.
 -- ============================================================================
 .mode column
 .headers on
 
 -- ----------------------------------------------------------------------------
--- C1. City-wide true occupancy: what share of the next 365 days is each
+-- C1. City-wide calendar unavailability (upper bound on occupancy): what share of the next 365 days is each
 -- listing unavailable, averaged across listings?
 -- ----------------------------------------------------------------------------
-SELECT ROUND(AVG(1.0 * booked_days / total_days) * 100, 1) AS avg_true_occupancy_pct,
+SELECT ROUND(AVG(1.0 * unavailable_days / total_days) * 100, 1) AS avg_unavail_pct,
        COUNT(*) AS listings
 FROM (
     SELECT listing_id,
            COUNT(*) AS total_days,
-           SUM(1 - available) AS booked_days
+           SUM(1 - available) AS unavailable_days
     FROM calendar
     GROUP BY listing_id
 );
 
 -- ----------------------------------------------------------------------------
--- C2. True vs estimated occupancy by neighbourhood (top 10 by listing count).
+-- C2. Calendar unavailability vs estimated occupancy by neighbourhood
+-- (top 10 by listing count).
 -- Shows whether Inside Airbnb's `estimated_occupancy_l365d` is biased.
 -- ----------------------------------------------------------------------------
 WITH cal AS (
     SELECT listing_id,
-           ROUND(100.0 * SUM(1 - available) / COUNT(*), 1) AS true_occ_pct
+           ROUND(100.0 * SUM(1 - available) / COUNT(*), 1) AS unavail_pct
     FROM calendar
     GROUP BY listing_id
 )
 SELECT l.neighbourhood_cleansed AS neighbourhood,
        COUNT(*) AS listings,
-       ROUND(AVG(cal.true_occ_pct), 1) AS true_occ_pct,
+       ROUND(AVG(cal.unavail_pct), 1) AS unavail_pct,
        ROUND(AVG(100.0 * l.estimated_occupancy_l365d / 365), 1) AS est_occ_pct,
-       ROUND(AVG(cal.true_occ_pct) - AVG(100.0 * l.estimated_occupancy_l365d / 365), 1)
-           AS bias_pts_true_minus_est
+       ROUND(AVG(cal.unavail_pct) - AVG(100.0 * l.estimated_occupancy_l365d / 365), 1)
+           AS gap_pts_unavail_minus_est
 FROM listings l
 JOIN cal ON cal.listing_id = l.id
 WHERE l.estimated_occupancy_l365d IS NOT NULL
@@ -67,21 +68,21 @@ GROUP BY cal_month
 ORDER BY cal_month;
 
 -- ----------------------------------------------------------------------------
--- C4. Booking lead-time proxy: how far ahead are listings currently booked?
+-- C4. Lead-time proxy: how far ahead does unavailability start?
 -- For each listing, days from its first calendar date to its first
 -- unavailable day; distribution of that lead time.
 -- ----------------------------------------------------------------------------
 WITH firsts AS (
     SELECT listing_id, MIN(date) AS start_date,
-           MIN(CASE WHEN available = 0 THEN date END) AS first_booked
+           MIN(CASE WHEN available = 0 THEN date END) AS first_unavailable
     FROM calendar
     GROUP BY listing_id
 )
 SELECT CASE
-           WHEN first_booked IS NULL THEN 'No bookings in 365d'
-           WHEN JULIANDAY(first_booked) - JULIANDAY(start_date) <= 7  THEN '0–7 days'
-           WHEN JULIANDAY(first_booked) - JULIANDAY(start_date) <= 30 THEN '8–30 days'
-           WHEN JULIANDAY(first_booked) - JULIANDAY(start_date) <= 90 THEN '31–90 days'
+           WHEN first_unavailable IS NULL THEN 'No unavailable days in 365d'
+           WHEN JULIANDAY(first_unavailable) - JULIANDAY(start_date) <= 7  THEN '0–7 days'
+           WHEN JULIANDAY(first_unavailable) - JULIANDAY(start_date) <= 30 THEN '8–30 days'
+           WHEN JULIANDAY(first_unavailable) - JULIANDAY(start_date) <= 90 THEN '31–90 days'
            ELSE '90+ days'
        END AS lead_time_band,
        COUNT(*) AS listings,
@@ -118,11 +119,11 @@ ORDER BY MIN(minimum_nights);
 SELECT l.room_type,
        COUNT(*) AS listings,
        ROUND(AVG(m.minimum_nights), 1) AS avg_min_nights,
-       ROUND(AVG(100.0 * m.booked_days / m.total_days), 1) AS avg_true_occ_pct
+       ROUND(AVG(100.0 * m.unavailable_days / m.total_days), 1) AS avg_unavail_pct
 FROM listings l
 JOIN (
     SELECT listing_id, MIN(minimum_nights) AS minimum_nights,
-           SUM(1 - available) AS booked_days, COUNT(*) AS total_days
+           SUM(1 - available) AS unavailable_days, COUNT(*) AS total_days
     FROM calendar
     GROUP BY listing_id
 ) m ON m.listing_id = l.id

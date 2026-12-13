@@ -56,11 +56,10 @@ airbnb-toronto-sql-analysis/
 │   ├── 01_setup-2026-09.sql # same pipeline, September CSV (June script untouched)
 │   ├── 02_exploration.sql  # data-quality & exploratory checks (Q0–Q8)
 │   ├── 03_analysis.sql     # 11 business questions (A1–A11)
-│   ├── 04_calendar_analysis.sql  # real occupancy from calendar.csv (C1–C6, August)
+│   ├── 04_calendar_analysis.sql  # calendar unavailability from calendar.csv (C1–C6, August)
 │   └── 05_reviews_analysis.sql   # review volume/velocity/text trends (R1–R6, August)
 ├── scripts/
-│   ├── make_charts.py      # generates docs/charts from the June db (matplotlib)
-│   └── make_charts_month.py # parameterized variant: --db --outdir --label
+│   └── make_charts_month.py # chart generator: --db --outdir --label
 ├── docs/
 │   ├── findings.md             # June findings report (filled)
 │   ├── findings-2026-07.md     # July findings report (filled)
@@ -71,7 +70,7 @@ airbnb-toronto-sql-analysis/
 │   ├── query_output-2026-07.txt # July: actual analysis output
 │   ├── query_output-2026-08.txt # August: actual analysis output
 │   ├── query_output-2026-09.txt # September: actual analysis output
-│   ├── query_output-04-calendar.txt # August: calendar occupancy queries
+│   ├── query_output-04-calendar.txt # August: calendar unavailability queries
 │   ├── query_output-05-reviews.txt  # August: review-trend queries
 │   └── charts/                 # June figures + charts/2026-07/, 2026-08/, 2026-09/
 └── README.md
@@ -163,7 +162,7 @@ sections 6–7 of the
 [August findings report](docs/findings-2026-08.md).
 
 Headline: calendar unavailability averages **47.8%** — an upper bound on
-true occupancy, since unavailable days mix bookings with host blocks —
+occupancy, since unavailable days mix bookings with host blocks —
 running ~2.4× above Inside Airbnb's backward estimate (~20%); review
 volume peaked at 24,685 reviews (Jul 2026); 56% of listings require
 8–30-night minimum stays.
@@ -198,7 +197,7 @@ below is comparable month to month (charts show the latest, September 2026):
 
   ![Price by rating band](docs/charts/2026-09/price_by_rating_band.png)
 
-- **Availability sweet spot** — occupancy peaks (~25%) for listings
+- **Availability sweet spot** — estimated occupancy peaks (~25%) for listings
   available 91–180 days/yr; listings bookable 301+ days sit at 13.8%,
   suggesting a long tail of stale supply.
 
@@ -256,7 +255,7 @@ Complete output of all 11 analysis queries:
 See [`docs/findings.md`](docs/findings.md) for the full write-up, including
 limitations (single snapshot, estimated occupancy/revenue fields are Inside
 Airbnb's models, not Airbnb's books) and ideas for extension
-(multi-snapshot trends, calendar.csv occupancy analysis, reviews.csv sentiment).
+(multi-snapshot trends, calendar.csv unavailability analysis, reviews.csv sentiment).
 
 > **Note:** `data/` (CSVs + built SQLite dbs, ~476 MB) is gitignored. Clone,
 > then re-download the data and run e.g. `sql/01_setup-2026-08.sql` to
@@ -265,8 +264,9 @@ Airbnb's models, not Airbnb's books) and ideas for extension
 ## Interactive dashboard
 
 A Streamlit dashboard over all four monthly snapshots (June → September 2026):
-KPI cards and month-over-month trends, neighbourhoods, hosts, pricing, true
-(calendar-derived) occupancy and reviews for August, plus an interactive
+KPI cards and month-over-month trends, neighbourhoods, hosts, pricing,
+calendar unavailability (an upper bound on occupancy) and reviews for
+August, plus an interactive
 value-finder built on the A11 query.
 
 **Live app (public):**

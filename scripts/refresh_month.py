@@ -249,6 +249,20 @@ def write_state(paths: dict, status: str, log: logging.Logger,
     log.info("state %s -> %s", paths["month"], status)
 
 
+def _canonical_listings_csv(dest: Path) -> Path | None:
+    """Newest existing listings-YYYY-MM.csv that isn't dest's own month.
+
+    The schema reference for header checks — derived from whatever
+    snapshots exist, so it rolls forward across year boundaries instead
+    of pinning one hardcoded month forever.
+    """
+    own = dest.name.replace(".csv.gz", ".csv")
+    cands = [c for c in DATA.glob("listings-????-??.csv")
+             if c.name != own
+             and re.fullmatch(r"listings-\d{4}-\d{2}\.csv", c.name)]
+    return max(cands, key=lambda c: c.name) if cands else None
+
+
 def check_download(dest: Path) -> str:
     """'ok' | 'corrupt' | 'header_mismatch' for an existing listings.csv.gz."""
     try:
@@ -256,16 +270,17 @@ def check_download(dest: Path) -> str:
             header = f.readline().rstrip("\n")
     except Exception:
         return "corrupt"
-    canonical = DATA / "listings-2026-09.csv"
-    if canonical.exists():
-        ref_header = canonical.open(encoding="utf-8").readline().rstrip("\n")
+    canonical = _canonical_listings_csv(dest)
+    if canonical is not None:
+        with canonical.open(encoding="utf-8") as f:
+            ref_header = f.readline().rstrip("\n")
         if header != ref_header:
             return "header_mismatch"
     return "ok"
 
 
 def _decompress(dest: Path, log: logging.Logger) -> None:
-    csv_path = dest.with_suffix("").with_suffix(".csv")  # listings-2026-10.csv
+    csv_path = dest.with_suffix("").with_suffix(".csv")  # listings-<month>.csv
     with gzip.open(dest, "rb") as src, open(csv_path, "wb") as f:
         shutil.copyfileobj(src, f, length=1024 * 1024)
     log.info("decompressed to %s", csv_path.name)
@@ -286,7 +301,7 @@ def download_release(release: str, dest: Path, log: logging.Logger) -> None:
             _decompress(dest, log)
             return
         if status == "header_mismatch":
-            log.error("header mismatch vs 2026-09 snapshot in existing %s — "
+            log.error("header mismatch vs prior snapshot in existing %s — "
                       "schema change? exiting 1", dest.name)
             sys.exit(1)
         log.warning("existing %s is corrupt — deleting and re-downloading", dest.name)
@@ -312,7 +327,7 @@ def download_release(release: str, dest: Path, log: logging.Logger) -> None:
         dest.unlink(missing_ok=True)
         sys.exit(1)
     if status == "header_mismatch":
-        log.error("header mismatch vs 2026-09 snapshot — schema change? exiting 1")
+        log.error("header mismatch vs prior snapshot — schema change? exiting 1")
         sys.exit(1)
     log.info("download OK: %d bytes", dest.stat().st_size)
     _decompress(dest, log)
@@ -321,25 +336,67 @@ def download_release(release: str, dest: Path, log: logging.Logger) -> None:
 # --------------------------------------------------------------------------
 # 2. database build + query runs + charts
 # --------------------------------------------------------------------------
+def _setup_template(month: str) -> tuple[Path, str]:
+    """(path, source_month) of the newest 01_setup-<month>.sql before `month`.
+
+    Derived from the sql/ directory so January runs template off
+    December (or the latest prior snapshot) with no hardcoded year.
+    """
+    cands = []
+    for f in SQL.glob("01_setup-????-??.sql"):
+        m = re.fullmatch(r"01_setup-(\d{4}-\d{2})\.sql", f.name)
+        if m and m.group(1) < month:
+            cands.append((m.group(1), f))
+    if not cands:
+        raise FileNotFoundError(
+            f"no prior 01_setup-<month>.sql template for {month}")
+    src_month, path = max(cands)
+    return path, src_month
+
+
 def write_setup_sql(paths: dict, log: logging.Logger) -> None:
-    """Generate sql/01_setup-<month>.sql from the September template."""
-    template = (SQL / "01_setup-2026-09.sql").read_text(encoding="utf-8")
+    """Generate sql/01_setup-<month>.sql from the latest prior template."""
     month, release = paths["month"], paths["release"]
+    try:
+        template_path, src_month = _setup_template(month)
+    except FileNotFoundError as e:
+        log.error("%s — exiting 1", e)
+        sys.exit(1)
+    template = template_path.read_text(encoding="utf-8")
     csv_name = paths["csv"].name
     db_name = paths["db"].name
     new_sql_name = paths["setup_sql"].name
+    src_y, src_m = src_month.split("-")
 
+    # Snapshot line is regex-substituted: generated templates stamp the
+    # full release date ("Snapshot: 2027-01-15 release"), hand-made ones
+    # the month ("Snapshot: 2026-09 release") — either must roll forward.
+    template, n_snap = re.subn(r"Snapshot: \d{4}-\d{2}(-\d{2})? release",
+                               f"Snapshot: {release} release", template)
+    if not n_snap:
+        log.error("setup template has no Snapshot release line — exiting 1")
+        sys.exit(1)
     subs = [
-        ("Snapshot: 2026-09 release", f"Snapshot: {release} release"),
-        ("listings-2026-09.csv", csv_name),
+        (f"listings-{src_month}.csv", csv_name),
+        (f"sqlite3 data/airbnb_toronto_{src_y}_{src_m}.db < sql/{template_path.name}",
+         f"sqlite3 data/{db_name} < sql/{new_sql_name}"),
         ("sqlite3 data/airbnb_toronto.db < sql/01_setup.sql",
          f"sqlite3 data/{db_name} < sql/{new_sql_name}"),
+        (f"{template_path.name} — Toronto Airbnb Listings",
+         f"{new_sql_name} — Toronto Airbnb Listings"),
         ("01_setup.sql — Toronto Airbnb Listings", f"{new_sql_name} — Toronto Airbnb Listings"),
     ]
-    for old, new in subs:
+    # The run-command/title substitutions are alternatives depending on
+    # which generation the template is; require the snapshot + csv subs
+    # (the ones that affect what gets loaded), apply the rest if present.
+    required = subs[:1]
+    optional = subs[1:]
+    for old, new in required:
         if old not in template:
             log.error("setup template substitution failed for %r — exiting 1", old[:60])
             sys.exit(1)
+        template = template.replace(old, new)
+    for old, new in optional:
         template = template.replace(old, new)
     paths["setup_sql"].write_text(template, encoding="utf-8")
     log.info("wrote %s", paths["setup_sql"].name)
@@ -581,7 +638,8 @@ def _md_table(headers: list, rows: list) -> str:
 
 def previous_metrics(month: str) -> dict | None:
     """Latest metrics-<month>.json older than the current month."""
-    cands = sorted(DOCS.glob("metrics-2026-*.json"))
+    cands = sorted(c for c in DOCS.glob("metrics-????-??.json")
+                   if re.fullmatch(r"metrics-\d{4}-\d{2}", c.stem))
     older = [c for c in cands if c.stem < f"metrics-{month}"]
     if not older:
         return None
@@ -673,7 +731,7 @@ def write_report(paths: dict, metrics: dict, prev: dict | None, log: logging.Log
     L.append("")
     L.append("Top 5 neighbourhoods by listing count:")
     L.append("")
-    L.append(_md_table(["Neighbourhood", "Listings", "City share", "Avg price", "Median price"],
+    L.append(_md_table(["Neighbourhood", "Priced listings", "Share of priced supply", "Avg price", "Median price"],
                        [[r["nb"], r["n"], f'{r["pct_supply"]}%', _cad(r["avg_price"]), _cad(r["median_price"])]
                         for r in top5_nb]))
     L.append("")
@@ -702,12 +760,14 @@ def write_report(paths: dict, metrics: dict, prev: dict | None, log: logging.Log
     L.append("")
     L.append(f"![Price by rating band](charts/{month}/price_by_rating_band.png)")
     L.append("")
-    L.append("### 3.5 Availability and occupancy (A5)")
+    L.append("### 3.5 Availability and estimated occupancy (A5)")
     L.append("")
-    L.append(_md_table(["Availability band", "Listings", "Avg est. occupied days/yr", "Implied occupancy"],
+    L.append(_md_table(["Availability band", "Priced listings", "Avg est. occupied days/yr", "Implied est. occupancy"],
                        [[r["band"], f"{r['n']:,}", r["avg_occ_days"], f'{r["implied_pct"]}%'] for r in m2["availability"]]))
     L.append("")
-    L.append("Note: `estimated_occupancy_l365d` is Inside Airbnb's estimate, not observed bookings.")
+    L.append("Note: `estimated_occupancy_l365d` is Inside Airbnb's estimate, not observed bookings; "
+             "bands cover priced listings reporting availability_365. Calendar unavailability "
+             "(where measured) is an upper bound on occupancy, not booked occupancy.")
     L.append("")
     L.append(f"![Occupancy by availability](charts/{month}/occupancy_by_availability.png)")
     L.append("")
@@ -728,7 +788,7 @@ def write_report(paths: dict, metrics: dict, prev: dict | None, log: logging.Log
     L.append("")
     L.append("### 3.8 Who owns the supply? (A8)")
     L.append("")
-    L.append(_md_table(["Host size band", "Hosts", "Listings", "% of supply", "Avg listing price"],
+    L.append(_md_table(["Host size band", "Hosts", "Priced listings", "% of priced supply", "Avg listing price"],
                        [[r["band"], f"{r['hosts']:,}", f"{r['listings']:,}", f'{r["pct_supply"]}%', _cad(r["avg_price"])]
                         for r in m2["host_concentration"]]))
     L.append("")
@@ -746,7 +806,7 @@ def write_report(paths: dict, metrics: dict, prev: dict | None, log: logging.Log
     L.append("")
     L.append("Top 5 neighbourhoods by avg estimated annual revenue per listing:")
     L.append("")
-    L.append(_md_table(["Neighbourhood", "Listings", "Avg est. annual revenue", "Avg est. occupancy days"],
+    L.append(_md_table(["Neighbourhood", "Priced listings", "Avg est. annual revenue", "Avg est. occupancy days"],
                        [[r["nb"], r["n"], f'${r["avg_rev"]:,.0f}', r["avg_occ_days"]] for r in rev_top5]))
     L.append("")
     L.append("### 3.11 Best-value picks (A11)")
@@ -759,7 +819,7 @@ def write_report(paths: dict, metrics: dict, prev: dict | None, log: logging.Log
     L.append("")
     L.append("## 4. Limitations")
     L.append("")
-    L.append("- **Single snapshot:** no true time series; occupancy/revenue are modelled")
+    L.append("- **Single snapshot:** no true time series; estimated occupancy/revenue are modelled")
     L.append("  estimates from one scrape, and `price` is a quoted nightly rate, not a transacted price.")
     L.append(f"- **Missing prices ({m2['pct_missing_price']}%):** listings without an active quote are excluded")
     L.append("  from price math.")
@@ -844,24 +904,38 @@ def update_readme(paths: dict, metrics: dict, log: logging.Logger) -> None:
                 out.append(newline + "\n")
                 done = True
         text = "".join(out)
-    for old, new in [
-        (f"│   ├── 01_setup-{y}-{m}.sql", None),  # guard handled below
-    ]:
-        pass
-    if f"01_setup-{month}.sql" not in text:
-        text = text.replace(
-            "│   ├── 01_setup-2026-09.sql # same pipeline, September CSV (June script untouched)\n",
-            "│   ├── 01_setup-2026-09.sql # same pipeline, September CSV (June script untouched)\n"
-            f"│   ├── 01_setup-{month}.sql # same pipeline, {label} CSV (June script untouched)\n")
-    if f"findings-{month}.md" not in text or f"query_output-{month}.txt" not in text:
-        text = text.replace(
-            "│   ├── findings-2026-09.md     # September findings report (filled)\n",
-            "│   ├── findings-2026-09.md     # September findings report (filled)\n"
-            f"│   ├── findings-{month}.md     # {label} findings report (auto-generated)\n")
-        text = text.replace(
-            "│   ├── query_output-2026-09.txt # September: actual analysis output\n",
-            "│   ├── query_output-2026-09.txt # September: actual analysis output\n"
-            f"│   ├── query_output-{month}.txt # {label}: actual analysis output\n")
+    def _insert_after_last(pattern: str, newline: str) -> None:
+        """Insert newline after the last README line matching pattern.
+
+        Anchoring on the latest existing entry of each kind keeps the
+        structure tree chronological across year boundaries instead of
+        pinning insertions to one hardcoded month's line.
+        """
+        nonlocal text
+        lines = text.splitlines(keepends=True)
+        at = None
+        for i, ln in enumerate(lines):
+            if re.search(pattern, ln):
+                at = i + 1
+        if at is not None:
+            lines.insert(at, newline + "\n")
+            text = "".join(lines)
+
+    # Anchor/guard on structure-tree lines only ("│   ├── …"): prose and
+    # the snapshots table also mention these filenames, and anchoring on
+    # the last prose mention would strand the new line outside the tree.
+    if f"├── 01_setup-{month}.sql" not in text:
+        _insert_after_last(
+            r"├── 01_setup-\d{4}-\d{2}\.sql",
+            f"│   ├── 01_setup-{month}.sql # same pipeline, {label} CSV (June script untouched)")
+    if f"├── findings-{month}.md" not in text:
+        _insert_after_last(
+            r"├── findings-\d{4}-\d{2}\.md",
+            f"│   ├── findings-{month}.md     # {label} findings report (auto-generated)")
+    if f"├── query_output-{month}.txt" not in text:
+        _insert_after_last(
+            r"├── query_output-\d{4}-\d{2}\.txt",
+            f"│   ├── query_output-{month}.txt # {label}: actual analysis output")
 
     readme.write_text(text, encoding="utf-8")
     log.info("README updated with %s snapshot", month)

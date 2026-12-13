@@ -1,5 +1,40 @@
 # Changelog
 
+## 2026-12-12 (Tier 3)
+
+- Denominator labels made explicit everywhere: Superhost share is of
+  priced listings (41.3% in September — the number is unchanged, the
+  base is now named), no-quote/never-reviewed are of all listings,
+  neighbourhood/host shares are of priced supply, registry shares are
+  of registrations, and the August city unavailability (share of all
+  calendar days) is distinguished from the per-listing neighbourhood
+  averages. No September headline number moved (22,050 listings;
+  entire-home median $230; private-room median $81; overall median
+  $161; premium 2.84×).
+- Completeness: the neighbourhood comparator and value finder now
+  offer all 140 neighbourhoods (was top 60); every top-N chart/table
+  states "top N of M" and the big ones carry an all-neighbourhoods
+  expander; each tab header dates its snapshot (exact release date
+  for the latest, month for older snapshots).
+- Fragility: bundle schema validation on load (v2 stamp; legacy v1
+  bundle still accepted) with a clear error page instead of wrong
+  numbers, empty-frame guards instead of IndexError, and a 1-hour
+  cache TTL on all data loaders.
+- Dead weight: June-only `scripts/make_charts.py` deleted (the
+  parameterized month variant is the one the refresh runs); bundle
+  builder drops nine unused listings columns and the unread
+  min-nights bands (27 MB → 21 MB on the next rebuild) and renames
+  `true_occ_*` to calendar-unavailability naming (schema v2; app
+  reads either). Requirements pinned with upper bounds.
+- Refresh pipeline year-rollover: canonical header reference, setup-SQL
+  template, previous-metrics lookup and README structure insertions
+  are all derived from the latest existing snapshot instead of
+  hardcoded 2026-09 anchors — synthetic January/February 2027 runs
+  verified. Occupancy wording swept in app, READMEs, chart script,
+  calendar SQL and the findings template: calendar unavailability is
+  an upper bound on occupancy, never "true" or "booked" occupancy
+  (AirDNA's external booked figure stays labelled as AirDNA's).
+
 ## 2026-12-12 (Tier 2)
 
 - Release detection now probes every day of the month (mid-month days

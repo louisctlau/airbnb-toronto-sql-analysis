@@ -70,7 +70,99 @@ def _discover_months() -> tuple[dict, dict]:
             {_label(c): c for c in codes})
 
 
-MONTHS, MONTH_CODES = _discover_months()
+# Bundle schema: v2 (current builder) renames the calendar-unavailability
+# columns/tables to unavailability language and stamps bundle_meta.
+# The deployed v1 bundle (no bundle_meta, legacy true_occ_* names) is
+# still accepted — queries below pick whichever names are present — so
+# app and bundle can deploy in either order. Anything else is a clear
+# error page instead of wrong numbers or a KeyError traceback.
+BUNDLE_SCHEMA_VERSION = 2
+BUNDLE_REQUIRED_TABLES = {
+    "listings_slim", "monthly_kpis", "calendar_monthly",
+    "calendar_summary", "review_volume", "velocity_top",
+}
+BUNDLE_REQUIRED_COLUMNS = {
+    "monthly_kpis": {"month", "listings", "entire_med", "private_med",
+                     "no_quote_pct", "superhost_share", "never_reviewed_pct"},
+    "listings_slim": {"month", "id", "name", "neighbourhood_cleansed",
+                      "room_type", "price", "bedrooms",
+                      "review_scores_rating", "number_of_reviews",
+                      "reviews_per_month", "host_id", "host_is_superhost",
+                      "calculated_host_listings_count", "availability_30",
+                      "availability_60", "availability_90",
+                      "availability_365"},
+    "calendar_monthly": {"cal_month", "pct_available"},
+    "review_volume": {"review_month", "reviews"},
+    "velocity_top": {"name", "nb", "room_type", "price", "reviews_pm",
+                     "reviews"},
+}
+
+
+def _bundle_schema() -> tuple[dict, list]:
+    """({table: {columns}}, [problems]) for the bundle db; {} if local."""
+    if not BUNDLE:
+        return {}, []
+    try:
+        conn = sqlite3.connect(f"file:{BUNDLE_DB}?mode=ro", uri=True)
+        try:
+            tables = {r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
+            schema = {t: {r[1] for r in conn.execute(f"PRAGMA table_info({t})")}
+                      for t in tables}
+            problems = []
+            if "bundle_meta" in tables:
+                row = conn.execute(
+                    "SELECT value FROM bundle_meta WHERE key = 'schema_version'"
+                ).fetchone()
+                version = row[0] if row else None
+                if version != str(BUNDLE_SCHEMA_VERSION):
+                    problems.append(
+                        f"bundle schema_version is {version!r}, this app "
+                        f"expects {BUNDLE_SCHEMA_VERSION} — rebuild the "
+                        "bundle with scripts/build_dashboard_bundle.py")
+            for t in sorted(BUNDLE_REQUIRED_TABLES - tables):
+                problems.append(f"bundle is missing table {t}")
+            # Calendar-unavailability aggregate: v2 name or legacy v1 name.
+            if not ({"calendar_unavailability_neighbourhood",
+                     "calendar_occupancy_neighbourhood"} & tables):
+                problems.append(
+                    "bundle is missing table "
+                    "calendar_unavailability_neighbourhood")
+            for t, cols in BUNDLE_REQUIRED_COLUMNS.items():
+                if t in schema:
+                    for c in sorted(cols - schema[t]):
+                        problems.append(f"bundle table {t} is missing column {c}")
+            if "calendar_summary" in schema and not (
+                    {"city_unavail_pct", "city_true_occ_pct"}
+                    & schema["calendar_summary"]):
+                problems.append(
+                    "bundle table calendar_summary is missing column "
+                    "city_unavail_pct")
+            if "monthly_kpis" in tables:
+                n = conn.execute(
+                    "SELECT COUNT(*) FROM monthly_kpis").fetchone()[0]
+                if not n:
+                    problems.append("bundle monthly_kpis is empty (no snapshots)")
+            return schema, problems
+        finally:
+            conn.close()
+    except Exception as e:  # unreadable/corrupt bundle file
+        return {}, [f"bundle database can't be read ({e})"]
+
+
+BUNDLE_SCHEMA, BUNDLE_PROBLEMS = _bundle_schema()
+
+
+def _bundle_col(table: str, *names: str) -> str:
+    """First of `names` present in bundle `table` (v2 name, else legacy)."""
+    cols = BUNDLE_SCHEMA.get(table, set())
+    for n in names:
+        if n in cols:
+            return n
+    return names[0]
+
+
+MONTHS, MONTH_CODES = ({}, {}) if BUNDLE_PROBLEMS else _discover_months()
 
 
 def toronto_today() -> date:
@@ -120,6 +212,20 @@ def refresh_status() -> dict:
                 encoding="utf-8"))
     except Exception:
         return {}
+
+def snapshot_caption(view: str) -> str:
+    """Per-snapshot dating for page headers.
+
+    The exact release date is known only for the latest snapshot (the
+    refresh status stamp); older snapshots are dated by month rather
+    than guessing a scrape day the bundle doesn't record.
+    """
+    release = refresh_status().get("latest_release") or ""
+    if release[:7] == MONTH_CODES.get(view):
+        return (f"Snapshot: {view} (Inside Airbnb release "
+                f"{date.fromisoformat(release).strftime('%d %b %Y')}).")
+    return f"Snapshot: {view} (Inside Airbnb monthly snapshot)."
+
 
 st.set_page_config(
     page_title="Toronto Airbnb — SQL Analysis Dashboard",
@@ -176,13 +282,21 @@ def connect(db: str) -> sqlite3.Connection:
     return conn
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def query(db: str, sql: str, params: tuple = ()) -> pd.DataFrame:
     conn = connect(db)
     try:
         return pd.read_sql_query(sql, conn, params=params)
     finally:
         conn.close()
+
+
+def _first_row(df: pd.DataFrame, what: str):
+    """First row of a one-row result, or a clear error instead of IndexError."""
+    if df.empty:
+        raise ValueError(f"No data for {what} — the snapshot is empty or "
+                         "the bundle is incomplete.")
+    return df.iloc[0]
 
 
 def kpi_query(view: str):
@@ -193,11 +307,11 @@ def kpi_query(view: str):
     return kpi_sql(src_for(view)), ()
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def kpis(view: str) -> dict:
     db = MONTHS[view]
     sql, params = kpi_query(view)
-    row = query(db, sql, params).iloc[0]
+    row = _first_row(query(db, sql, params), f"{view} KPIs")
     return {
         "listings": int(row["listings"]),
         "entire_med": round(float(row["entire_med"]), 2),
@@ -208,7 +322,7 @@ def kpis(view: str) -> dict:
     }
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def all_kpis() -> pd.DataFrame:
     rows = []
     for label in MONTHS:
@@ -243,7 +357,7 @@ def neighbourhoods_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def neighbourhoods(view: str) -> pd.DataFrame:
     return query(MONTHS[view], neighbourhoods_sql(view))
 
@@ -262,7 +376,7 @@ def superhost_stats_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def superhost_stats(view: str) -> pd.DataFrame:
     return query(MONTHS[view], superhost_stats_sql(view))
 
@@ -286,7 +400,7 @@ def host_concentration_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def host_concentration(view: str) -> pd.DataFrame:
     return query(MONTHS[view], host_concentration_sql(view))
 
@@ -304,7 +418,7 @@ def room_medians_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def room_medians(view: str) -> pd.DataFrame:
     return query(MONTHS[view], room_medians_sql(view))
 
@@ -323,7 +437,7 @@ def bedroom_curve_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def bedroom_curve(view: str) -> pd.DataFrame:
     return query(MONTHS[view], bedroom_curve_sql(view))
 
@@ -344,36 +458,41 @@ def rating_bands_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def rating_bands(view: str) -> pd.DataFrame:
     return query(MONTHS[view], rating_bands_sql(view))
 
 
-def true_occupancy_by_nb_sql(view: str) -> str:
+def calendar_unavailability_by_nb_sql(view: str) -> str:
     if BUNDLE:
-        return """
+        # v2 bundle names, legacy v1 names accepted (see _bundle_schema)
+        table = ("calendar_unavailability_neighbourhood"
+                 if "calendar_unavailability_neighbourhood" in BUNDLE_SCHEMA
+                 else "calendar_occupancy_neighbourhood")
+        col = _bundle_col(table, "unavail_pct", "true_occ_pct")
+        return f"""
         SELECT nb, listings,
-               true_occ_pct, est_occ_pct
-        FROM calendar_occupancy_neighbourhood
+               {col} AS unavail_pct, est_occ_pct
+        FROM {table}
         """
     src = src_for(view)
     return f"""
     WITH occ AS (
       SELECT l.id, l.neighbourhood_cleansed AS nb, l.estimated_occupancy_l365d,
-             SUM(1 - c.available) * 100.0 / COUNT(*) AS true_occ
+             SUM(1 - c.available) * 100.0 / COUNT(*) AS unavail
       FROM calendar c JOIN {src} l ON l.id = c.listing_id
       GROUP BY l.id)
     SELECT nb, COUNT(*) AS listings,
-           ROUND(AVG(true_occ), 1) AS true_occ_pct,
+           ROUND(AVG(unavail), 1) AS unavail_pct,
            ROUND(AVG(estimated_occupancy_l365d) * 100.0 / 365, 1) AS est_occ_pct
     FROM occ GROUP BY nb HAVING listings >= 20
-    ORDER BY true_occ_pct DESC LIMIT 10
+    ORDER BY unavail_pct DESC LIMIT 10
     """
 
 
-@st.cache_data
-def true_occupancy_by_nb(view: str) -> pd.DataFrame:
-    return query(MONTHS[view], true_occupancy_by_nb_sql(view))
+@st.cache_data(ttl=3600)
+def calendar_unavailability_by_nb(view: str) -> pd.DataFrame:
+    return query(MONTHS[view], calendar_unavailability_by_nb_sql(view))
 
 
 def availability_curve_sql(view: str) -> str:
@@ -388,23 +507,25 @@ def availability_curve_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def availability_curve(view: str) -> pd.DataFrame:
     return query(MONTHS[view], availability_curve_sql(view))
 
 
-def city_true_occupancy_sql(view: str) -> str:
+def city_calendar_unavailability_sql(view: str) -> str:
     if BUNDLE:
-        return "SELECT city_true_occ_pct AS occ FROM calendar_summary"
+        col = _bundle_col("calendar_summary", "city_unavail_pct",
+                          "city_true_occ_pct")
+        return f"SELECT {col} AS occ FROM calendar_summary"
     return """
     SELECT SUM(1 - available) * 100.0 / COUNT(*) AS occ FROM calendar
     """
 
 
-@st.cache_data
-def city_true_occupancy(view: str) -> float:
-    df = query(MONTHS[view], city_true_occupancy_sql(view))
-    return round(float(df.iloc[0]["occ"]), 1)
+@st.cache_data(ttl=3600)
+def city_calendar_unavailability(view: str) -> float:
+    df = query(MONTHS[view], city_calendar_unavailability_sql(view))
+    return round(float(_first_row(df, "city calendar unavailability")["occ"]), 1)
 
 
 def review_volume_sql(view: str) -> str:
@@ -418,7 +539,7 @@ def review_volume_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def review_volume(view: str) -> pd.DataFrame:
     return query(MONTHS[view], review_volume_sql(view))
 
@@ -441,18 +562,18 @@ def review_velocity_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def review_velocity(view: str) -> pd.DataFrame:
     return query(MONTHS[view], review_velocity_sql(view))
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def neighbourhood_list(view: str) -> list:
     src = src_for(view)
     df = query(MONTHS[view], f"""
     SELECT neighbourhood_cleansed AS nb, COUNT(*) AS n
     FROM {src} WHERE neighbourhood_cleansed IS NOT NULL
-    GROUP BY nb ORDER BY n DESC LIMIT 60
+    GROUP BY nb ORDER BY n DESC
     """)
     return df["nb"].tolist()
 
@@ -462,6 +583,14 @@ def neighbourhood_list(view: str) -> list:
 # professionalization trend, forward availability, neighbourhood comparator.
 # ----------------------------------------------------------------------------
 MONTH_ORDER = list(MONTHS)  # discovered chronologically; see _discover_months
+if BUNDLE_PROBLEMS or not MONTH_ORDER:
+    st.error("The dashboard data bundle doesn't match what this app "
+             "expects, so no numbers are shown rather than wrong ones:")
+    for _problem in BUNDLE_PROBLEMS or ["no snapshots found"]:
+        st.markdown(f"- {_problem}")
+    st.caption("Rebuild it with `python3 scripts/build_dashboard_bundle.py` "
+               "and redeploy app + bundle together.")
+    st.stop()
 LATEST, PRIOR = MONTH_ORDER[-1], MONTH_ORDER[-2]
 
 
@@ -477,7 +606,7 @@ def id_delta_sql(view: str) -> str:
     return f"SELECT id FROM {src_for(view)}"
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def listing_id_delta(new_view: str, old_view: str) -> tuple:
     """(added, removed) listing-id counts between two snapshots."""
     new_ids = set(query(MONTHS[new_view], id_delta_sql(new_view))["id"])
@@ -497,10 +626,10 @@ def overall_median_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def overall_median(view: str) -> float:
     df = query(MONTHS[view], overall_median_sql(view))
-    return float(df.iloc[0]["median_price"])
+    return float(_first_row(df, f"{view} overall median")["median_price"])
 
 
 def room_mix_sql(view: str) -> str:
@@ -511,7 +640,7 @@ def room_mix_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def room_mix(view: str) -> pd.DataFrame:
     return query(MONTHS[view], room_mix_sql(view))
 
@@ -530,7 +659,7 @@ def nb_median_pair_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def nb_price_movers(new_view: str, old_view: str,
                     min_listings: int = 50) -> pd.DataFrame:
     """Top-3 neighbourhood median-price movers between two snapshots."""
@@ -542,7 +671,7 @@ def nb_price_movers(new_view: str, old_view: str,
     m = m[(m["n_new"] >= min_listings) & (m["n_old"] >= min_listings)].copy()
     m["change_pct"] = (m["med_new"] / m["med_old"] - 1) * 100
     m["abs_change"] = m["change_pct"].abs()
-    return m.sort_values("abs_change", ascending=False).head(3)
+    return m.sort_values("abs_change", ascending=False)
 
 
 def host_size_sql(view: str) -> str:
@@ -562,12 +691,12 @@ def host_size_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def host_size_trend() -> pd.DataFrame:
     """Professionalization trend across every snapshot in the warehouse."""
     rows = []
     for label in MONTH_ORDER:
-        r = query(MONTHS[label], host_size_sql(label)).iloc[0]
+        r = _first_row(query(MONTHS[label], host_size_sql(label)), f"{label} host-size trend")
         rows.append({"month": label,
                      "pct_multi": float(r["pct_multi"]),
                      "pct_5plus": float(r["pct_5plus"]),
@@ -606,7 +735,7 @@ def revenue_nb_sql(view: str) -> str:
       WHERE price > 0 AND availability_30 IS NOT NULL
         AND neighbourhood_cleansed IS NOT NULL)
     WHERE rn IN ((cnt + 1) / 2, (cnt + 2) / 2)
-    GROUP BY nb ORDER BY listings DESC LIMIT 15
+    GROUP BY nb ORDER BY listings DESC
     """
 
 
@@ -620,19 +749,19 @@ def revenue_exclusions_sql(view: str) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def revenue_by_room(view: str) -> pd.DataFrame:
     return query(MONTHS[view], revenue_room_sql(view))
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def revenue_by_nb(view: str) -> pd.DataFrame:
     return query(MONTHS[view], revenue_nb_sql(view))
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def revenue_exclusions(view: str) -> tuple:
-    r = query(MONTHS[view], revenue_exclusions_sql(view)).iloc[0]
+    r = _first_row(query(MONTHS[view], revenue_exclusions_sql(view)), f"{view} revenue exclusions")
     return int(r["no_price"]), int(r["no_avail"] or 0)
 
 
@@ -685,16 +814,16 @@ def fwd_avail_nb_sql(view: str) -> str:
         AND availability_30 IS NOT NULL AND availability_60 IS NOT NULL
         AND availability_90 IS NOT NULL)
     GROUP BY nb HAVING listings >= 30
-    ORDER BY listings DESC LIMIT 15
+    ORDER BY listings DESC
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def fwd_avail_city(view: str) -> pd.Series:
-    return query(MONTHS[view], fwd_avail_city_sql(view)).iloc[0]
+    return _first_row(query(MONTHS[view], fwd_avail_city_sql(view)), f"{view} forward availability")
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def fwd_avail_nb(view: str) -> pd.DataFrame:
     return query(MONTHS[view], fwd_avail_nb_sql(view))
 
@@ -736,7 +865,7 @@ def comparator_medians_sql(view: str, nbs: list) -> str:
     """
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def comparator(view: str, nbs: tuple) -> tuple:
     """(stats table with medians joined, long-form medians) for chosen nbs."""
     stats = query(MONTHS[view], comparator_stats_sql(view, list(nbs)),
@@ -768,7 +897,7 @@ AIRDNA_ADR = 122         # $/night, trailing 12 months
 AIRDNA_REVENUE = 28100   # $/listing/year, trailing 12 months
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def load_registry() -> pd.DataFrame:
     """Frozen registry CSV, schema-checked.
 
@@ -790,7 +919,7 @@ def load_registry() -> pd.DataFrame:
     return reg
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def registry_wards() -> pd.DataFrame:
     reg = load_registry()
     w = (reg.groupby("ward_name").size().rename("registrations")
@@ -799,7 +928,7 @@ def registry_wards() -> pd.DataFrame:
     return w
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def registry_property_mix() -> pd.DataFrame:
     reg = load_registry()
     m = (reg.groupby("property_type").size().rename("registrations")
@@ -808,7 +937,7 @@ def registry_property_mix() -> pd.DataFrame:
     return m
 
 
-@st.cache_data
+@st.cache_data(ttl=3600)
 def registry_top_addresses(n: int = 10) -> pd.DataFrame:
     reg = load_registry()
     a = (reg.groupby("address").size().rename("registrations")
@@ -870,9 +999,9 @@ if view == "Trends (all months)":
         "entire_med": "Entire-home median ($/night)",
         "private_med": "Private-room median ($/night)",
         "premium": "Entire-home premium ratio",
-        "no_quote_pct": "No price quote (%)",
-        "superhost_share": "Superhost share of listings (%)",
-        "never_reviewed_pct": "Never reviewed (%)",
+        "no_quote_pct": "No price quote (% of all listings)",
+        "superhost_share": "Superhost share of priced listings (%)",
+        "never_reviewed_pct": "Never reviewed (% of all listings)",
         "listings": "Total listings",
     }
     cols = st.columns(2)
@@ -886,7 +1015,9 @@ if view == "Trends (all months)":
     st.dataframe(df.drop(columns="snapshot_date").set_index("month"),
                  use_container_width=True)
     st.caption("Each value is recomputed live from that month's SQLite database "
-               "with the same window-function median semantics as sql/03_analysis.sql.")
+               "with the same window-function median semantics as sql/03_analysis.sql. "
+               "Denominators: Superhost share is of priced listings (price > 0); "
+               "no-quote and never-reviewed shares are of all listings.")
 
     st.subheader("Overall median price — all room types")
     overall = with_snapshot_dates(pd.DataFrame(
@@ -938,6 +1069,15 @@ if view == "Trends (all months)":
     st.plotly_chart(fig, use_container_width=True)
     piv = traj.pivot(index="neighbourhood", columns="month", values="median")
     st.dataframe(piv, use_container_width=True)
+    st.caption(f"Showing the 8 largest neighbourhoods of "
+               f"{len(neighbourhoods(LATEST))} in the {LATEST} snapshot; "
+               "medians are over priced listings.")
+    with st.expander(f"All neighbourhoods — {LATEST} snapshot"):
+        st.dataframe(neighbourhoods(LATEST).rename(columns={
+            "nb": "Neighbourhood", "listings": "Priced listings",
+            "avg_price": "Avg price ($)", "median_price": "Median price ($)",
+            "pct_supply": "Share of priced supply %"}),
+            use_container_width=True, hide_index=True)
     view_sql(room_mix_sql(LATEST) + "\n-- and overall_median_sql + "
              "neighbourhoods_sql, each run once per snapshot month.",
              "Room mix counts listings by room_type per snapshot; the overall "
@@ -1028,23 +1168,33 @@ if view == "Registered vs listed":
     st.plotly_chart(fig, use_container_width=True)
     st.write(f"{wards.iloc[0]['ward_name']} alone holds "
              f"{int(wards.iloc[0]['registrations']):,} registrations "
-             f"({wards.iloc[0]['share_pct']:.1f}%); the top 3 wards hold "
+             f"({wards.iloc[0]['share_pct']:.1f}% of registrations); "
+             f"the top 3 wards hold "
              f"{int(wards.head(3)['registrations'].sum()):,} "
-             f"({wards.head(3)['share_pct'].sum():.1f}%). The same downtown "
+             f"({wards.head(3)['share_pct'].sum():.1f}% of registrations). "
+             "The same downtown "
              "core topped Inside Airbnb in September 2026 too — "
              "Waterfront Communities-The Island was its largest "
              "neighbourhood (2,946 listings, 17.6% of priced supply) and "
              "sits inside Spadina-Fort York.")
     st.dataframe(wards.head(10).rename(columns={
         "ward_name": "Ward", "registrations": "Registrations",
-        "share_pct": "Share %"}),
+        "share_pct": "Share of registrations %"}),
         use_container_width=True, hide_index=True)
+    st.caption(f"Showing the top 10 of {len(wards)} wards.")
+    with st.expander("All wards"):
+        st.dataframe(wards.rename(columns={
+            "ward_name": "Ward", "registrations": "Registrations",
+            "share_pct": "Share of registrations %"}),
+            use_container_width=True, hide_index=True)
 
     st.subheader("The tower effect")
     top_addr = registry_top_addresses(10)
     st.dataframe(top_addr.rename(columns={
         "address": "Address", "registrations": "Registrations"}),
         use_container_width=True, hide_index=True)
+    st.caption(f"Showing the top 10 of {reg['address'].nunique():,} "
+               "registered addresses.")
     st.write(f"The top 8 addresses hold "
              f"{int(top_addr.head(8)['registrations'].sum()):,} "
              f"registrations "
@@ -1063,7 +1213,7 @@ if view == "Registered vs listed":
     multi_unit = mix[mix["property_type"].isin(["Condominium", "Apartment"])]["share_pct"].sum()
     st.write("Condominiums plus apartments are "
              f"{multi_unit:.1f}% "
-             "of the registry — the registered market is roughly half "
+             "of registrations — the registered market is roughly half "
              "multi-unit buildings, half houses. (Inside Airbnb's cut is "
              "different — room type, not property type — so the mixes are "
              "not directly comparable: in the frozen September 2026 "
@@ -1071,7 +1221,7 @@ if view == "Registered vs listed":
              "31.7% private rooms.)")
     st.dataframe(mix.rename(columns={
         "property_type": "Property type", "registrations": "Registrations",
-        "share_pct": "Share %"}),
+        "share_pct": "Share of registrations %"}),
         use_container_width=True, hide_index=True)
 
     st.subheader(f"Reading the {coverage:.1f}% honestly")
@@ -1121,6 +1271,8 @@ tab_over, tab_nb, tab_hosts, tab_price, tab_occ, tab_rev, tab_val = st.tabs(TABS
 # ----------------------------------------------------------------------------
 with tab_over:
     st.header(f"Overview — {view}")
+    st.caption(snapshot_caption(view) + " Superhost share is of priced "
+               "listings (price > 0); no-price-quote share is of all listings.")
     k = kpis(view)
     c1, c2, c3 = st.columns(3)
     c1.metric("Listings", f"{k['listings']:,}")
@@ -1128,8 +1280,8 @@ with tab_over:
     c3.metric("Private-room median", f"${k['private_med']:,.2f}")
     c4, c5, c6 = st.columns(3)
     c4.metric("Entire-home premium", f"{k['entire_med'] / k['private_med']:.2f}×")
-    c5.metric("Superhost share", f"{k['superhost_share']}%")
-    c6.metric("No price quote", f"{k['no_quote_pct']}%")
+    c5.metric("Superhost share of priced listings", f"{k['superhost_share']}%")
+    c6.metric("No price quote (% of all listings)", f"{k['no_quote_pct']}%")
     _ksql, _kparams = kpi_query(view)
     view_sql(_ksql + (f"\n-- bound parameter: {_kparams[0]}" if _kparams else ""))
 
@@ -1146,11 +1298,14 @@ with tab_over:
               f"${med_new:,.2f}",
               delta=f"{(med_new / med_old - 1) * 100:+.1f}% vs {PRIOR}")
     s_delta = k_new["superhost_share"] - k_old["superhost_share"]
-    st.write(f"Superhost share: **{k_new['superhost_share']}%** "
+    st.write(f"Superhost share of priced listings: "
+             f"**{k_new['superhost_share']}%** "
              f"({s_delta:+.1f} pts vs {PRIOR}).")
-    movers = nb_price_movers(LATEST, PRIOR)
+    movers_all = nb_price_movers(LATEST, PRIOR)
+    movers = movers_all.head(3)
     st.markdown("**Biggest neighbourhood median-price movers** "
-                "(neighbourhoods with ≥50 priced listings in both months):")
+                f"(top 3 of {len(movers_all)} neighbourhoods with ≥50 "
+                "priced listings in both months):")
     mv = movers.rename(columns={
         "nb": "Neighbourhood", "med_old": f"Median {PRIOR} ($)",
         "med_new": f"Median {LATEST} ($)", "change_pct": "Change %",
@@ -1191,6 +1346,8 @@ with tab_over:
 
 with tab_nb:
     st.header(f"Neighbourhoods — {view}")
+    st.caption(snapshot_caption(view) + " Counts and shares here are over "
+               "priced listings (price > 0).")
     nb = neighbourhoods(view)
     top15 = nb.head(15)
 
@@ -1206,16 +1363,26 @@ with tab_nb:
                   labels={"nb": "", "median_price": "Median $/night"},
                   title="Top 15 neighbourhoods by median nightly price")
     st.plotly_chart(fig2, use_container_width=True)
+    st.caption(f"Charts show the top 15 of {len(nb)} neighbourhoods.")
+    with st.expander("All neighbourhoods"):
+        st.dataframe(nb.rename(columns={
+            "nb": "Neighbourhood", "listings": "Priced listings",
+            "avg_price": "Avg price ($)", "median_price": "Median price ($)",
+            "pct_supply": "Share of priced supply %"}),
+            use_container_width=True, hide_index=True)
     view_sql(neighbourhoods_sql(view),
              "One query feeds both charts above (top-15 cut taken in pandas).")
 
     st.subheader("Mean vs median — where averages lie")
-    skew = nb[nb["listings"] >= 50].copy()
+    skew_all = nb[nb["listings"] >= 50]
+    skew = skew_all.copy()
     skew["skew_ratio"] = (skew["avg_price"] - skew["median_price"]) / skew["median_price"]
     skew = skew.sort_values("skew_ratio", ascending=False).head(10)
     fig3 = go.Figure()
     fig3.add_trace(go.Bar(name="Mean", x=skew["nb"], y=skew["avg_price"]))
     fig3.add_trace(go.Bar(name="Median", x=skew["nb"], y=skew["median_price"]))
+    st.caption(f"Showing the 10 most skewed of {len(skew_all)} "
+               "neighbourhoods with ≥50 priced listings.")
     fig3.update_layout(barmode="group", title="Mean vs median price (most skewed neighbourhoods)",
                        xaxis_tickangle=-30)
     st.plotly_chart(fig3, use_container_width=True)
@@ -1230,11 +1397,15 @@ with tab_nb:
              "(mean − median) / median is computed in pandas.")
 
     st.subheader("Neighbourhood comparator")
-    st.caption("Pick 2–4 neighbourhoods for a side-by-side view. Occupancy "
-               "upper bound = calendar unavailability over the next 365 days "
-               "(booked + host-blocked days) — an upper bound on occupancy, "
-               "not booked occupancy.")
     all_nb = neighbourhood_list(view)
+    st.caption(f"Pick 2–4 of all {len(all_nb)} neighbourhoods for a "
+               "side-by-side view. Superhost % is of priced listings in "
+               "the neighbourhood; occupancy upper bound = mean calendar "
+               "unavailability over the next 365 days (booked + "
+               "host-blocked days) across listings with availability "
+               "data — an upper bound on occupancy, not booked occupancy. "
+               "Reviews/month averages listings that report it.")
+
     picks = st.multiselect("Compare neighbourhoods", all_nb,
                            default=all_nb[:2], max_selections=4)
     if len(picks) < 2:
@@ -1247,7 +1418,7 @@ with tab_nb:
             "Listings": comp["listings"],
             "Entire-home median ($)": comp.get("Entire home/apt"),
             "Private-room median ($)": comp.get("Private room"),
-            "Superhost %": comp["superhost_pct"],
+            "Superhost % of priced listings": comp["superhost_pct"],
             "Occupancy upper bound %": comp["occ_upper_pct"],
             "Reviews / listing / month": comp["reviews_pm"],
         })
@@ -1265,6 +1436,9 @@ with tab_nb:
 
 with tab_hosts:
     st.header(f"Hosts — {view}")
+    st.caption(snapshot_caption(view) + " Host comparisons cover priced "
+               "listings (price > 0); average rating covers priced listings "
+               "with a rating, reviews/month those reporting it.")
     sh = superhost_stats(view)
     sh = sh[sh["host_type"] != "Unknown"]
     c1, c2, c3 = st.columns(3)
@@ -1303,7 +1477,10 @@ with tab_hosts:
     st.subheader("Professionalization trend — all snapshots")
     st.caption("Share of listings run by multi-listing hosts (the "
                "\"hotel-ization\" lens), trended across every snapshot in "
-               "the warehouse, independent of the snapshot selector.")
+               "the warehouse, independent of the snapshot selector. "
+               "Denominator: listings with a known host portfolio size "
+               "(calculated_host_listings_count); entire-home share uses "
+               "the same base.")
     trend = host_size_trend()
     cur = trend.iloc[-1]
     t1, t2, t3, t4 = st.columns(4)
@@ -1311,7 +1488,7 @@ with tab_hosts:
               f"{cur['pct_multi']:.1f}%")
     t2.metric("Listings with hosts running ≥5", f"{cur['pct_5plus']:.1f}%")
     t3.metric("Single-listing hosts", f"{cur['pct_single']:.1f}%")
-    t4.metric("Entire-home share", f"{cur['pct_entire']:.1f}%")
+    t4.metric("Entire-home share of listings", f"{cur['pct_entire']:.1f}%")
     melt = trend.melt(id_vars=["month", "snapshot_date"],
                       value_vars=["pct_multi", "pct_5plus", "pct_single",
                                   "pct_entire"])
@@ -1334,6 +1511,7 @@ with tab_hosts:
 
 with tab_price:
     st.header(f"Pricing — {view}")
+    st.caption(snapshot_caption(view))
 
     st.subheader("Estimated upper-bound revenue")
     st.caption("Estimated monthly revenue per listing = nightly price × "
@@ -1352,11 +1530,16 @@ with tab_price:
     rev_nb = revenue_by_nb(view)
     st.markdown("**Median estimated monthly revenue (upper bound) by "
                 "neighbourhood — top 15 by priced listings**")
-    st.dataframe(rev_nb.rename(columns={
+    _rev_cols = {
         "nb": "Neighbourhood",
         "median_est_revenue": "Median estimated monthly revenue — upper bound ($)",
-        "listings": "Priced listings"}),
-        use_container_width=True, hide_index=True)
+        "listings": "Priced listings"}
+    st.dataframe(rev_nb.head(15).rename(columns=_rev_cols),
+                 use_container_width=True, hide_index=True)
+    st.caption(f"Showing the top 15 of {len(rev_nb)} neighbourhoods.")
+    with st.expander("All neighbourhoods — estimated revenue (upper bound)"):
+        st.dataframe(rev_nb.rename(columns=_rev_cols),
+                     use_container_width=True, hide_index=True)
     no_price, no_avail = revenue_exclusions(view)
     st.caption(f"Excludes {no_price:,} listings with no price quote"
                + (f" and {no_avail:,} with no availability data"
@@ -1396,6 +1579,7 @@ with tab_price:
 
 with tab_occ:
     st.header(f"Occupancy — {view}")
+    st.caption(snapshot_caption(view))
 
     st.subheader(f"Forward availability — {view} snapshot")
     st.caption("Median share of days still bookable over the next 30 / 60 / "
@@ -1404,14 +1588,16 @@ with tab_occ:
                "day-by-day calendar exists only for the August snapshot, so "
                "this panel uses the per-listing availability windows the "
                "warehouse stores for every month. Low forward availability "
-               "means calendars are filling — booked or host-blocked.")
+               "means calendars are filling — booked or host-blocked. "
+               "Medians cover listings reporting all three availability "
+               "windows.")
     fc = fwd_avail_city(view)
     f1, f2, f3 = st.columns(3)
     f1.metric("Median available — next 30 days", f"{fc['med_avail_30']}%")
     f2.metric("Median available — next 60 days", f"{fc['med_avail_60']}%")
     f3.metric("Median available — next 90 days", f"{fc['med_avail_90']}%")
     fnb = fwd_avail_nb(view)
-    fm = fnb.melt(id_vars=["nb", "listings"],
+    fm = fnb.head(15).melt(id_vars=["nb", "listings"],
                   value_vars=["med_avail_30", "med_avail_60", "med_avail_90"])
     fm["variable"] = fm["variable"].map({
         "med_avail_30": "Next 30 days", "med_avail_60": "Next 60 days",
@@ -1422,6 +1608,15 @@ with tab_occ:
                  title="Forward availability by neighbourhood (top 15, ≥30 listings)")
     fig.update_layout(xaxis_tickangle=-30)
     st.plotly_chart(fig, use_container_width=True)
+    st.caption(f"Chart shows the top 15 of {len(fnb)} neighbourhoods "
+               "with ≥30 listings reporting availability.")
+    with st.expander("All neighbourhoods — forward availability"):
+        st.dataframe(fnb.rename(columns={
+            "nb": "Neighbourhood", "listings": "Listings",
+            "med_avail_30": "Median % available — next 30 days",
+            "med_avail_60": "Median % available — next 60 days",
+            "med_avail_90": "Median % available — next 90 days"}),
+            use_container_width=True, hide_index=True)
     view_sql(fwd_avail_city_sql(view) + "\n\n" + fwd_avail_nb_sql(view),
              "Medians use the window-function pattern: each window's "
              "ROW_NUMBER ordering picks the middle listing(s) per group.")
@@ -1436,28 +1631,33 @@ with tab_occ:
                    "snapshot only. Switch the snapshot selector to "
                    "August 2026 to see it.")
     else:
-        true_occ = city_true_occupancy(view)
+        unavail = city_calendar_unavailability(view)
         st.metric("City-wide calendar unavailability (upper bound on occupancy, next 365 days)",
-                  f"{true_occ}%")
+                  f"{unavail}%")
         st.caption("In the August 2026 snapshot, Inside Airbnb's "
                    "`estimated_occupancy_l365d` field puts this at "
                    "~20% — the calendar shows roughly **2.4×** more unavailable "
                    "days. Unavailable days mix bookings with host blocks (seasonal "
                    "closures, owner use), so this is calendar unavailability — "
-                   "an upper bound on occupancy, not booked occupancy.")
-        view_sql(city_true_occupancy_sql(view))
-        occ = true_occupancy_by_nb(view)
+                   "an upper bound on occupancy, not booked occupancy. "
+                   "City figure is the share of all calendar days "
+                   "unavailable; neighbourhood bars average each "
+                   "listing's unavailable share (neighbourhoods with "
+                   "≥20 listings in the calendar, top 10 by "
+                   "unavailability).")
+        view_sql(city_calendar_unavailability_sql(view))
+        occ = calendar_unavailability_by_nb(view)
         fig = go.Figure()
-        fig.add_trace(go.Bar(name="Unavailable %", x=occ["nb"], y=occ["true_occ_pct"]))
+        fig.add_trace(go.Bar(name="Unavailable %", x=occ["nb"], y=occ["unavail_pct"]))
         fig.add_trace(go.Bar(name="Inside Airbnb estimate %", x=occ["nb"],
                              y=occ["est_occ_pct"]))
         fig.update_layout(barmode="group", xaxis_tickangle=-30,
                           title="Calendar unavailability vs estimated occupancy — top 10 neighbourhoods",
                           yaxis_title="%")
         st.plotly_chart(fig, use_container_width=True)
-        view_sql(true_occupancy_by_nb_sql(view),
-                 "Bundle mode reads the precomputed "
-                 "calendar_occupancy_neighbourhood table, built from this "
+        view_sql(calendar_unavailability_by_nb_sql(view),
+                 "Bundle mode reads the precomputed calendar-"
+                 "unavailability neighbourhood table, built from this "
                  "query at bundle time.")
         av = availability_curve(view)
         fig = px.line(av, x="cal_month", y="pct_available", markers=True,
@@ -1470,6 +1670,7 @@ with tab_occ:
 
 with tab_rev:
     st.header(f"Reviews — {view}")
+    st.caption(snapshot_caption(view))
     st.subheader("August 2026 deep-dive — review-level analysis")
     st.caption("Fixed August 2026 snapshot analysis. The refresh "
                "downloads listings only, so this review deep-dive does "
@@ -1529,6 +1730,8 @@ with tab_rev:
                        "to show.")
 
         st.subheader("Fastest review velocity (August 2026 snapshot)")
+        st.caption("Top 15 listings by reviews/month among listings with "
+                   "≥20 reviews.")
         st.dataframe(review_velocity(view), use_container_width=True)
         view_sql(review_velocity_sql(view),
                  "Bundle mode reads the precomputed velocity_top table, built "
@@ -1536,6 +1739,7 @@ with tab_rev:
 
 with tab_val:
     st.header(f"Value finder — {view}")
+    st.caption(snapshot_caption(view))
     st.caption("The A11 query, interactive: highly-rated entire homes priced "
                "below their neighbourhood median.")
     col1, col2, col3 = st.columns(3)
@@ -1575,5 +1779,7 @@ with tab_val:
         if vals.empty:
             st.info("No listings match — try a higher max price or lower min rating.")
         else:
-            st.success(f"Found {len(vals)} value picks in {nb_choice}.")
+            st.success(f"Found {len(vals)} value picks in {nb_choice}"
+                       + (" (capped at 25 — narrow the filters to see "
+                          "the rest)." if len(vals) == 25 else "."))
             st.dataframe(vals, use_container_width=True)

@@ -44,7 +44,7 @@ in `../data/` instead.
 ## Tabs
 
 - **Overview** — KPI cards (listings, entire-home / private-room medians,
-  premium ratio, superhost share, no-price-quote %) recomputed live from the
+  premium ratio, superhost share of priced listings, no-price-quote % of all listings) recomputed live from the
   selected month's database, plus a month-over-month median-price sparkline.
 - **Neighbourhoods** — top-15 supply bars (coloured by median price), median
   price ranking, and a mean-vs-median skew chart with the Trinity-Bellwoods
@@ -54,9 +54,10 @@ in `../data/` instead.
   host-size band.
 - **Pricing** — median price by room type, bedroom marginal-cost curve
   (bar + `LAG()` line), price by rating band.
-- **Occupancy** — August 2026 only: calendar-derived **true** occupancy vs
-  Inside Airbnb's estimate by neighbourhood (top 10), and the availability
-  curve by month. Other months show a clear "August only" message.
+- **Occupancy** — forward availability for every snapshot, plus the
+  August 2026 deep-dive: calendar unavailability (an upper bound on
+  occupancy, not booked occupancy) vs Inside Airbnb's estimate by
+  neighbourhood (top 10), and the availability curve by month.
 - **Reviews** — August 2026 only: review volume by month (44 months), top
   review words 2023 vs 2026 (precomputed in `data/top_words.csv`), fastest
   review-velocity listings.

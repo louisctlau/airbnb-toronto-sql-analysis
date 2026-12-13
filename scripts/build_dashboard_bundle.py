@@ -12,6 +12,8 @@ the dashboard needs:
     velocity_top) so the dashboard never touches the raw calendar/reviews
     tables at page load.
   * monthly_kpis — one row per snapshot of full-precision headline metrics.
+  * bundle_meta — schema_version stamp the app validates on load
+    (v2: calendar-unavailability naming; the app still reads v1 bundles).
 
 Snapshots are discovered from data/airbnb_toronto_YYYY_MM.db filenames
 (the legacy airbnb_toronto.db is June 2026), so a refresh that builds a
@@ -46,16 +48,20 @@ def discover_snapshots() -> list[tuple[str, str]]:
 
 SNAPSHOTS = discover_snapshots()
 
+# Only columns the dashboard actually queries. (property_type, beds,
+# accommodates, bathrooms, host_listings_count, minimum_nights,
+# estimated_*_l365d, first/last_review were carried unused and dropped
+# in schema v2; August aggregates read them from the source db directly.)
 LISTING_COLS = [
-    "id", "name", "neighbourhood_cleansed", "room_type", "property_type",
-    "price", "bedrooms", "beds", "accommodates", "bathrooms",
+    "id", "name", "neighbourhood_cleansed", "room_type",
+    "price", "bedrooms",
     "review_scores_rating", "number_of_reviews", "reviews_per_month",
-    "host_id", "host_is_superhost", "host_listings_count",
-    "calculated_host_listings_count", "minimum_nights",
+    "host_id", "host_is_superhost",
+    "calculated_host_listings_count",
     "availability_30", "availability_60", "availability_90", "availability_365",
-    "estimated_occupancy_l365d", "estimated_revenue_l365d",
-    "last_review", "first_review",
 ]
+
+BUNDLE_SCHEMA_VERSION = 2
 
 MEDIAN_SQL = """
 SELECT AVG(price) FROM (
@@ -184,44 +190,35 @@ def main() -> int:
         FROM calendar GROUP BY cal_month ORDER BY cal_month"""))
 
     cur.execute("""
-    CREATE TABLE calendar_occupancy_neighbourhood (
-      nb TEXT, listings INT, true_occ_pct REAL, est_occ_pct REAL)
+    CREATE TABLE calendar_unavailability_neighbourhood (
+      nb TEXT, listings INT, unavail_pct REAL, est_occ_pct REAL)
     """)
     cur.executemany(
-        "INSERT INTO calendar_occupancy_neighbourhood VALUES (?,?,?,?)",
+        "INSERT INTO calendar_unavailability_neighbourhood VALUES (?,?,?,?)",
         aug.execute("""
         WITH occ AS (
           SELECT l.id, l.neighbourhood_cleansed AS nb, l.estimated_occupancy_l365d,
-                 SUM(1 - c.available) * 100.0 / COUNT(*) AS true_occ
+                 SUM(1 - c.available) * 100.0 / COUNT(*) AS unavail
           FROM calendar c JOIN listings l ON l.id = c.listing_id
           GROUP BY l.id)
         SELECT nb, COUNT(*) AS listings,
-               ROUND(AVG(true_occ), 1) AS true_occ_pct,
+               ROUND(AVG(unavail), 1) AS unavail_pct,
                ROUND(AVG(estimated_occupancy_l365d) * 100.0 / 365, 1) AS est_occ_pct
         FROM occ GROUP BY nb HAVING listings >= 20
-        ORDER BY true_occ_pct DESC LIMIT 10"""))
+        ORDER BY unavail_pct DESC LIMIT 10"""))
 
-    true_occ = aug.execute(
+    # City-wide calendar unavailability: share of all calendar days
+    # unavailable — an upper bound on occupancy, not booked occupancy.
+    # (The min-nights bands the v1 bundle carried here were never read
+    # by the app and are dropped in schema v2.)
+    unavail = aug.execute(
         "SELECT SUM(1 - available) * 100.0 / COUNT(*) FROM calendar").fetchone()[0]
-    min_nights = aug.execute("""
-        SELECT CASE WHEN minimum_nights <= 1 THEN '1 night'
-                    WHEN minimum_nights <= 7 THEN '2–7 nights'
-                    WHEN minimum_nights <= 30 THEN '8–30 nights'
-                    ELSE '31+ nights' END AS band,
-               ROUND(100.0 * COUNT(*) / (SELECT COUNT(*) FROM listings), 1) AS pct
-        FROM listings GROUP BY band""").fetchall()
     cur.execute("""
-    CREATE TABLE calendar_summary (
-      city_true_occ_pct REAL,
-      min_nights_1 REAL, min_nights_2_7 REAL,
-      min_nights_8_30 REAL, min_nights_31plus REAL)
+    CREATE TABLE calendar_summary (city_unavail_pct REAL)
     """)
-    bands = {b: p for b, p in min_nights}
-    cur.execute("INSERT INTO calendar_summary VALUES (?,?,?,?,?)", (
-        round(true_occ, 1),
-        bands.get("1 night", 0.0), bands.get("2–7 nights", 0.0),
-        bands.get("8–30 nights", 0.0), bands.get("31+ nights", 0.0)))
-    print(f"  calendar: city true occupancy = {true_occ:.1f}%")
+    cur.execute("INSERT INTO calendar_summary VALUES (?)",
+                (round(unavail, 1),))
+    print(f"  calendar: city unavailability (upper bound) = {unavail:.1f}%")
 
     cur.execute("""
     CREATE TABLE review_volume (review_month TEXT, reviews INT)
@@ -244,6 +241,12 @@ def main() -> int:
     ORDER BY reviews_per_month DESC LIMIT 15
     """)
     aug.close()
+
+    cur.execute("CREATE TABLE bundle_meta (key TEXT PRIMARY KEY, value TEXT)")
+    cur.executemany("INSERT INTO bundle_meta VALUES (?,?)", [
+        ("schema_version", str(BUNDLE_SCHEMA_VERSION)),
+        ("snapshots", ",".join(code for code, _ in SNAPSHOTS)),
+    ])
 
     out.commit()
     out.execute("VACUUM")

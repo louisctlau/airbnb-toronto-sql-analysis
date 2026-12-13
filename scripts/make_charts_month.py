@@ -336,7 +336,9 @@ ax1.legend([bars, line[0]], ["Avg nightly price", "Marginal cost of extra bedroo
 save(fig, "bedroom_marginal_cost.png")
 
 # ---------------------------------------------------------------------------
-# 7. occupancy_true_vs_estimate.png — calendar truth vs Inside Airbnb model
+# 7. occupancy_true_vs_estimate.png — calendar unavailability (upper
+#    bound on occupancy) vs Inside Airbnb model; filename kept for
+#    historical report links
 #    (C2 semantics). Requires `calendar` table; skipped if absent.
 # ---------------------------------------------------------------------------
 has_calendar = cur.execute(
@@ -347,13 +349,13 @@ if has_calendar:
     rows = cur.execute("""
     WITH cal AS (
         SELECT listing_id,
-               ROUND(100.0 * SUM(1 - available) / COUNT(*), 1) AS true_occ_pct
+               ROUND(100.0 * SUM(1 - available) / COUNT(*), 1) AS unavail_pct
         FROM calendar
         GROUP BY listing_id
     )
     SELECT l.neighbourhood_cleansed AS nb,
            COUNT(*) AS listings,
-           ROUND(AVG(cal.true_occ_pct), 1) AS true_occ,
+           ROUND(AVG(cal.unavail_pct), 1) AS unavail,
            ROUND(AVG(100.0 * l.estimated_occupancy_l365d / 365), 1) AS est_occ
     FROM listings l
     JOIN cal ON cal.listing_id = l.id
@@ -363,25 +365,25 @@ if has_calendar:
     LIMIT 10
     """).fetchall()
     nbs = [r["nb"] for r in rows]
-    true_o = [r["true_occ"] for r in rows]
+    unavail_o = [r["unavail"] for r in rows]
     est_o = [r["est_occ"] for r in rows]
-    print("\n[7] True (calendar) vs estimated occupancy, top-10 neighbourhoods:")
+    print("\n[7] Calendar unavailability (upper bound) vs estimated occupancy, top-10 neighbourhoods:")
     for r in rows:
-        print(f"    {r['nb']}: true {r['true_occ']}%, estimated {r['est_occ']}%, "
-              f"bias +{r['true_occ'] - r['est_occ']:.1f} pts")
+        print(f"    {r['nb']}: unavailable {r['unavail']}%, estimated {r['est_occ']}%, "
+              f"gap +{r['unavail'] - r['est_occ']:.1f} pts")
 
     fig, ax = plt.subplots(figsize=(10, 6))
     y = range(len(nbs))
     w = 0.38
-    ax.barh([i - w / 2 for i in y], true_o, height=w, color=BLUE, label="True occupancy (calendar)")
+    ax.barh([i - w / 2 for i in y], unavail_o, height=w, color=BLUE, label="Calendar unavailability (upper bound)")
     ax.barh([i + w / 2 for i in y], est_o, height=w, color=GRAY, label="Inside Airbnb estimate")
     ax.set_yticks(list(y))
     ax.set_yticklabels(nbs, fontsize=8.5)
     ax.invert_yaxis()
     ax.set_xlabel("Occupancy (%)")
-    ax.set_title(f"Forward calendar occupancy runs ~2.4× the backward estimate\n(Toronto, {label})")
+    ax.set_title(f"Forward calendar unavailability runs ~2.4× the backward estimate\n(upper bound on occupancy; Toronto, {label})")
     ax.legend(frameon=False, fontsize=9)
-    ax.set_xlim(0, max(true_o) * 1.15)
+    ax.set_xlim(0, max(unavail_o) * 1.15)
     save(fig, "occupancy_true_vs_estimate.png")
 else:
     print("\n[7] skipped — no calendar table")
