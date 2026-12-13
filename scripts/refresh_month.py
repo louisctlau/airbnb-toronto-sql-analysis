@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import calendar as _calendar
 import gzip
 import json
 import logging
@@ -36,8 +37,9 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -50,8 +52,30 @@ OWNER, REPO, GH_BRANCH = "louisctlau", "airbnb-toronto-sql-analysis", "main"
 IA_BASE = "https://data.insideairbnb.com/canada/on/toronto"
 CRED_HELPER = "/opt/hatch/skills/skill-creator/bin/dynamic_credentials.py"
 
-# Probe this many days around the 15th when looking for a month's release.
-PROBE_DAYS = [15, 16, 14, 13, 17, 12, 18]
+# Probe every day of a month when looking for its release, most likely
+# days first (Inside Airbnb usually lands mid-month) so the common case
+# still finds it in a few requests. The old 12-18 window could miss a
+# quarterly drop dated outside it entirely; this runs monthly, so a
+# worst case of ~93 HEAD requests across three months is acceptable.
+PROBE_DAYS = sorted(range(1, 32), key=lambda d: (abs(d - 15), d))
+
+# Committed status stamp the dashboard sidebar reads for its
+# "last successful refresh check" line. Written on every normal run
+# (Toronto date) and pushed with the bundle — or alone when a check
+# finds no new release — so the sidebar never has to guess a date.
+REFRESH_STATUS = ROOT / "dashboard" / "data" / "refresh_status.json"
+
+
+def toronto_today() -> date:
+    return datetime.now(ZoneInfo("America/Toronto")).date()
+
+
+class ReleaseCheckError(RuntimeError):
+    """Release detection could not be completed (403/network/5xx).
+
+    Distinct from "no release published": callers must surface this
+    (non-zero exit) rather than treating it as a silent no-op.
+    """
 
 MONTH_NAMES = ["January", "February", "March", "April", "May", "June",
                "July", "August", "September", "October", "November", "December"]
@@ -78,35 +102,54 @@ def setup_logging(month: str) -> logging.Logger:
 # --------------------------------------------------------------------------
 # 1. release detection + download
 # --------------------------------------------------------------------------
-def url_exists(url: str) -> bool:
-    """True if the URL answers 2xx. Tries HEAD, falls back to a 1-byte range GET."""
+def url_status(url: str) -> str:
+    """'found' (2xx), 'missing' (404), or 'error' (couldn't check).
+
+    Tries HEAD, falls back to a 1-byte range GET when HEAD is refused
+    or fails. A 403 is NOT "missing" — it usually means a WAF/bot gate
+    answered instead of the file server, so the release may well exist;
+    only a clean 404 proves absence.
+    """
+    last_error = None
     for method in ("HEAD", "GET"):
         try:
             req = urllib.request.Request(url, method=method)
             if method == "GET":
                 req.add_header("Range", "bytes=0-0")
             with urllib.request.urlopen(req, timeout=30) as resp:
-                return 200 <= resp.status < 300
+                if 200 <= resp.status < 300:
+                    return "found"
+                last_error = f"HTTP {resp.status}"
         except urllib.error.HTTPError as e:
-            if e.code in (403, 404):
-                return False
-        except Exception:
-            pass
-    return False
+            if e.code == 404:
+                return "missing"
+            last_error = f"HTTP {e.code}"
+        except Exception as e:  # DNS, TLS, timeout, reset, ...
+            last_error = f"{type(e).__name__}: {e}"
+    return "error"
+
+
+def url_exists(url: str) -> bool:
+    """Back-compat wrapper: True only on a confirmed 2xx."""
+    return url_status(url) == "found"
 
 
 def detect_release(target: str | None, log: logging.Logger) -> str | None:
     """Return the release date 'YYYY-MM-DD' of the newest available snapshot.
 
-    Without --month: probe the current month, then the two previous months.
-    With --month: probe only that month.
-    Returns None when no release is found (not an error — exit 0).
+    Without --month: probe the current month, then the two previous
+    months, every day of each (most likely days first, future days
+    skipped). With --month: probe only that month.
+    Returns None only when every probe cleanly 404s (no release
+    published — not an error). Raises ReleaseCheckError when probes
+    fail (403/network/5xx) in a way that could hide a newer release:
+    "couldn't check" must never masquerade as "nothing new".
     """
+    today = toronto_today()
     if target:
         y, m = map(int, target.split("-"))
         months = [(y, m)]
     else:
-        today = date.today()
         months = []
         y, m = today.year, today.month
         for _ in range(3):
@@ -114,17 +157,56 @@ def detect_release(target: str | None, log: logging.Logger) -> str | None:
             m -= 1
             if m == 0:
                 m, y = 12, y - 1
+    errors: list[str] = []
     for y, m in months:
+        last_day = _calendar.monthrange(y, m)[1]
         for day in PROBE_DAYS:
+            if day > last_day:
+                continue
+            if (y, m) == (today.year, today.month) and day > today.day:
+                continue  # a future-dated release cannot exist yet
             rel = f"{y:04d}-{m:02d}-{day:02d}"
             url = f"{IA_BASE}/{rel}/data/listings.csv.gz"
-            log.info("probing %s", url)
-            if url_exists(url):
+            status = url_status(url)
+            if status == "found":
+                newer_errors = [e for e in errors if e[:7] > rel[:7]]
+                if newer_errors:
+                    # A newer month couldn't be fully checked, so this
+                    # may not be the newest release. (Errors earlier in
+                    # the same month don't matter: one release a month,
+                    # and this is it.)
+                    raise ReleaseCheckError(
+                        f"found release {rel} but {len(newer_errors)} "
+                        f"probe(s) in newer month(s) failed "
+                        f"({'; '.join(newer_errors[:3])}) — cannot "
+                        "confirm it is the newest; retry next run")
                 log.info("found release %s", rel)
                 return rel
+            if status == "error":
+                errors.append(rel)
+                log.warning("probe failed (couldn't check) for %s", rel)
         log.info("no release found for %04d-%02d", y, m)
+    if errors:
+        raise ReleaseCheckError(
+            f"{len(errors)} release probe(s) failed "
+            f"({'; '.join(errors[:5])}) and no release was found — "
+            "treating as a failed check, not 'no new release'")
     log.info("no new release published yet — nothing to do")
     return None
+
+
+def write_refresh_status(result: str, release: str | None,
+                         log: logging.Logger) -> None:
+    """Stamp dashboard/data/refresh_status.json (Toronto date)."""
+    REFRESH_STATUS.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "last_checked": toronto_today().isoformat(),
+        "latest_release": release,
+        "result": result,
+    }
+    REFRESH_STATUS.write_text(json.dumps(payload, indent=2) + "\n",
+                              encoding="utf-8")
+    log.info("refresh status stamped: %s", payload)
 
 
 def month_paths(release: str) -> dict:
@@ -797,6 +879,8 @@ def git_commit(paths: dict, log: logging.Logger) -> None:
         str(paths["setup_sql"]), str(paths["query_output"]), str(paths["findings"]),
         "README.md", "CHANGELOG.md",
         "dashboard/app.py", "dashboard/data/market_summary.db",
+        "dashboard/data/str_registrations.csv",
+        "dashboard/data/refresh_status.json",
         *[str(p) for p in sorted(paths["charts_dir"].glob("*.png"))],
         "scripts/refresh_month.py", "scripts/refresh_month.md",
         "scripts/build_dashboard_bundle.py",
@@ -903,6 +987,21 @@ class GitHub:
         return commit["sha"]
 
 
+def push_refresh_status(log: logging.Logger) -> None:
+    """Push only the status stamp (no-new-release / already-processed runs).
+
+    Keeps the sidebar's last-checked date honest between quarterly
+    drops. A failure here exits non-zero via the caller — a check that
+    happened but couldn't be published should not look like silence.
+    """
+    gh = GitHub(log)
+    sha = gh.push_files(
+        {"dashboard/data/refresh_status.json": REFRESH_STATUS},
+        f"Refresh check {toronto_today().isoformat()}: no new Toronto release",
+        log)
+    log.info("refresh status pushed, commit %s", sha)
+
+
 # --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
@@ -917,9 +1016,19 @@ def main() -> None:
     log = setup_logging(args.month or "detect")
 
     t0 = time.time()
-    release = detect_release(args.month, log)
+    try:
+        release = detect_release(args.month, log)
+    except ReleaseCheckError as e:
+        # Couldn't check != nothing new: surface it, exit non-zero, and
+        # leave the status stamp untouched so the sidebar keeps showing
+        # the last *successful* check.
+        log.error("release check FAILED: %s", e)
+        sys.exit(1)
     if release is None:
         log.info("no release available — exiting 0")
+        if not args.dry_run and not args.month:
+            write_refresh_status("no_new_release", None, log)
+            push_refresh_status(log)
         return
     paths = month_paths(release)
     if paths["month"] != (args.month or "detect"):
@@ -938,6 +1047,10 @@ def main() -> None:
     if state.get("status") == "complete":
         log.info("%s already fully processed (state=complete, %s) — skipping cleanly",
                  paths["month"], state.get("updated_at", "?"))
+        if not args.dry_run and not args.month:
+            write_refresh_status("latest_release_already_processed",
+                                 release, log)
+            push_refresh_status(log)
         return
     partial = [name for name in ("csv_gz", "db", "findings", "metrics")
                if paths[name].exists()]
@@ -946,6 +1059,10 @@ def main() -> None:
                     "re-running pipeline (steps overwrite their own output)",
                     paths["month"], state.get("status"), partial)
     write_state(paths, "in_progress", log)
+    if not args.dry_run and not args.month:
+        # Stamped now, published with the pipeline push below; if the
+        # pipeline fails, the stamp never reaches the live app.
+        write_refresh_status("new_release_processed", release, log)
     try:
         _run_pipeline(paths, release, args.dry_run, log)
     except SystemExit as e:
@@ -1026,6 +1143,10 @@ def _run_pipeline(paths: dict, release: str, dry_run: bool,
             "dashboard/app.py": ROOT / "dashboard" / "app.py",
             "dashboard/data/market_summary.db":
                 ROOT / "dashboard" / "data" / "market_summary.db",
+            "dashboard/data/str_registrations.csv":
+                ROOT / "dashboard" / "data" / "str_registrations.csv",
+            **({"dashboard/data/refresh_status.json": REFRESH_STATUS}
+               if REFRESH_STATUS.exists() else {}),
             "scripts/refresh_month.py": SCRIPTS / "refresh_month.py",
             "scripts/refresh_month.md": SCRIPTS / "refresh_month.md",
             "scripts/build_dashboard_bundle.py":

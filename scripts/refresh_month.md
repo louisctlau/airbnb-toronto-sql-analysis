@@ -10,10 +10,18 @@ dashboard bundle rebuild → README update → local git commit → GitHub push.
 
 1. **Release detection.** Probes
    `https://data.insideairbnb.com/canada/on/toronto/<YYYY-MM-DD>/data/listings.csv.gz`
-   for days 15, 16, 14, 13, 17, 12, 18 of the current month, then the two
-   previous months. First 2xx wins. If nothing is found the script logs
-   "no release available" and **exits 0** (not an error — releases simply
-   aren't published yet).
+   for **every day** of the current month (most likely mid-month days
+   first, future days skipped), then the two previous months — a
+   quarterly drop dated outside the old 12–18 window is no longer
+   invisible. First 2xx wins. Only a clean 404 counts as "not there":
+   if probes fail with 403/network/5xx in a way that could hide a newer
+   release, the run logs "release check FAILED" and **exits 1** —
+   "couldn't check" never masquerades as "nothing new". If every probe
+   cleanly 404s the script logs "no release available" and **exits 0**.
+   Every successful check stamps `dashboard/data/refresh_status.json`
+   (Toronto date) and pushes it — alone on no-new-release runs, with
+   the bundle otherwise — so the dashboard sidebar's last-checked line
+   stays honest between quarterly drops.
 2. **Retryable state.** `logs/refresh-<month>.state.json` records
    `in_progress` / `failed` / `complete`. Only `complete` (written after a
    successful GitHub push) skips a month. Any partial state — a run that
@@ -89,6 +97,7 @@ Run logs land in `logs/refresh-<YYYY-MM>.log` (gitignored).
 | Symptom | Cause | Fix |
 |---|---|---|
 | "no release available", exit 0 | Inside Airbnb hasn't published this month's release | Wait; the next run will pick it up. |
+| "release check FAILED", exit 1 | Probes got 403/network/5xx instead of clean 404s — detection couldn't be completed | Check connectivity / Inside Airbnb availability, then re-run. The sidebar keeps showing the last *successful* check until a run completes. |
 | Header mismatch, exit 1 | Inside Airbnb changed the listings schema | Inspect the new header, adapt the setup SQL template manually, re-run. |
 | sqlite3 error, exit 1 | Query vs schema mismatch or disk full | Read the tail of the log (`logs/refresh-*.log`), fix, re-run (idempotent — but delete a partial `.db` first if the build failed mid-import). |
 | GitHub API 403/409 on push | Rate limit or ref race | Re-run; pushes are idempotent. If a 401/403 persists, check `custom.github` via the github skill. |

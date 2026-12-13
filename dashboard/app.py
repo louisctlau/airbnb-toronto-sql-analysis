@@ -8,10 +8,12 @@ exists (built by scripts/build_dashboard_bundle.py): in that "bundle mode"
 every tab works identically off the small committed bundle, no full
 databases or secrets needed. See dashboard/README.md.
 """
+import json
 import re
 import sqlite3
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.express as px
@@ -69,6 +71,55 @@ def _discover_months() -> tuple[dict, dict]:
 
 
 MONTHS, MONTH_CODES = _discover_months()
+
+
+def toronto_today() -> date:
+    """Today in Toronto — never the Streamlit Cloud server's UTC date."""
+    return datetime.now(ZoneInfo("America/Toronto")).date()
+
+
+def snapshot_date(label: str) -> date:
+    """Snapshot month as a real date ('September 2026' -> 2026-09-01).
+
+    Trend charts plot against this, not equally-spaced categories, so a
+    quarterly Sep->Dec jump spans three months of axis instead of
+    drawing with the same slope as Aug->Sep.
+    """
+    y, m = MONTH_CODES[label].split("-")
+    return date(int(y), int(m), 1)
+
+
+def with_snapshot_dates(df: pd.DataFrame,
+                        month_col: str = "month") -> pd.DataFrame:
+    df = df.copy()
+    df["snapshot_date"] = pd.to_datetime(
+        df[month_col].map(lambda label: snapshot_date(label).isoformat()))
+    return df.sort_values("snapshot_date")
+
+
+def trend_axis(fig, labels):
+    """Real-date x-axis with every snapshot labelled (completeness)."""
+    fig.update_xaxes(
+        title_text="Snapshot date",
+        tickvals=[snapshot_date(label).isoformat() for label in labels],
+        ticktext=list(labels),
+        tickangle=-30 if len(labels) > 5 else 0,
+    )
+    return fig
+
+
+def refresh_status() -> dict:
+    """Last successful refresh check, stamped by scripts/refresh_month.py.
+
+    Returns {} when unavailable — the sidebar then simply omits the
+    last-checked line instead of guessing a date.
+    """
+    try:
+        return json.loads(
+            (BASE / "data" / "refresh_status.json").read_text(
+                encoding="utf-8"))
+    except Exception:
+        return {}
 
 st.set_page_config(
     page_title="Toronto Airbnb — SQL Analysis Dashboard",
@@ -522,10 +573,7 @@ def host_size_trend() -> pd.DataFrame:
                      "pct_5plus": float(r["pct_5plus"]),
                      "pct_single": float(r["pct_single"]),
                      "pct_entire": float(r["pct_entire"])})
-    df = pd.DataFrame(rows)
-    df["month"] = pd.Categorical(df["month"], categories=MONTH_ORDER,
-                                 ordered=True)
-    return df.sort_values("month")
+    return with_snapshot_dates(pd.DataFrame(rows))
 
 
 def revenue_room_sql(view: str) -> str:
@@ -701,12 +749,17 @@ def comparator(view: str, nbs: tuple) -> tuple:
 
 # ----------------------------------------------------------------------------
 # Added Nov 2026: City of Toronto STR registry vs Inside Airbnb listings.
-# The registry is a CSV, not a snapshot table: read it with pandas and
-# aggregate at page load. To refresh, re-pull from Toronto Open Data,
-# overwrite dashboard/data/str_registrations.csv and update REGISTRY_DATE.
+# FROZEN comparison (Dec 2026 decision): the page is a fixed November
+# 2026 pairing — 23 Nov 2026 registry pull vs the September 2026
+# listings snapshot — labelled as such, with no recurring refresh
+# obligation. The prose numbers describe that pairing only, so the
+# listings side is pinned to September 2026 below; do NOT point it at
+# LATEST, and do NOT overwrite the CSV without rewriting the prose.
 # ----------------------------------------------------------------------------
 REGISTRY_CSV = BASE / "data" / "str_registrations.csv"
-REGISTRY_DATE = "23 November 2026"  # dataset last refreshed that day
+REGISTRY_DATE = "23 November 2026"  # frozen pull date
+REGISTRY_LISTINGS_VIEW = "September 2026"  # frozen listings snapshot
+REGISTRY_REQUIRED_COLUMNS = {"ward_name", "property_type", "address"}
 REGISTRY_SOURCE = ("https://open.toronto.ca/dataset/"
                    "short-term-rentals-registration/")
 AIRDNA_LISTINGS = 15118  # AirDNA Toronto, Oct 2026 (page updated 17 Nov 2026)
@@ -717,7 +770,24 @@ AIRDNA_REVENUE = 28100   # $/listing/year, trailing 12 months
 
 @st.cache_data
 def load_registry() -> pd.DataFrame:
-    return pd.read_csv(REGISTRY_CSV)
+    """Frozen registry CSV, schema-checked.
+
+    Raises ValueError with a readable message on a missing file,
+    missing columns, or an empty pull, so the page can degrade to an
+    explanation instead of crashing on a groupby KeyError.
+    """
+    if not REGISTRY_CSV.exists():
+        raise ValueError(f"Registry CSV not found: {REGISTRY_CSV.name}")
+    reg = pd.read_csv(REGISTRY_CSV)
+    missing = REGISTRY_REQUIRED_COLUMNS - set(reg.columns)
+    if missing:
+        raise ValueError(
+            "Registry CSV is missing expected column(s): "
+            + ", ".join(sorted(missing))
+            + f" (found: {', '.join(reg.columns)})")
+    if reg.empty:
+        raise ValueError("Registry CSV is empty.")
+    return reg
 
 
 @st.cache_data
@@ -760,36 +830,41 @@ st.sidebar.markdown("---")
 st.sidebar.markdown(
     "Source: [Inside Airbnb](https://insideairbnb.com/get-the-data/) "
     "detailed listings, Toronto. CC BY 4.0. Prices in CAD. "
-    "Calendar + reviews data exist for the **August 2026** snapshot only."
+    "Calendar + reviews are an **August 2026 deep-dive** (fixed "
+    "snapshot; see the Occupancy and Reviews tabs)."
 )
 
-# Next scheduled refresh: the 20th of each month (monthly cron).
-_today = date.today()
-if _today.day <= 20:
-    _ny, _nm = _today.year, _today.month
-else:
-    _ny, _nm = (_today.year + 1, 1) if _today.month == 12 else (_today.year, _today.month + 1)
-st.sidebar.caption(f"Next data update: 20 {date(_ny, _nm, 1).strftime('%B %Y')}")
-
-if LATEST == "September 2026":
-    # 23 Nov 2026: Inside Airbnb now publishes quarterly ("generally
-    # quarterly data for the last 12 months"), so no October or November
-    # Toronto release was ever coming — the next drop is likely
-    # mid-December. Gated on the latest snapshot so the note disappears
-    # automatically when the next release is processed.
-    st.sidebar.caption("**Update 23 Nov 2026:** no new Toronto release — "
-                       "Inside Airbnb now publishes **quarterly**, so the "
-                       "latest release is still 16 Sep 2026, already "
-                       "processed and in this dashboard (September "
-                       "snapshot). The next Toronto drop is likely "
-                       "mid-December.")
+# Data-driven dating only: latest snapshot from the bundle, quarterly
+# cadence, and the refresh script's last-successful-check stamp. No
+# "next update" promise and no date that goes stale on its own.
+_status = refresh_status()
+_latest_release = _status.get("latest_release") or ""
+_release_note = ""
+if _latest_release[:7] == MONTH_CODES[LATEST]:
+    _release_note = (f" (release "
+                     f"{date.fromisoformat(_latest_release).strftime('%d %b %Y')})")
+st.sidebar.caption(f"Latest snapshot: **{LATEST}**{_release_note}. "
+                   "Inside Airbnb publishes **quarterly**; the refresh "
+                   "checks for a new release monthly and this dashboard "
+                   "updates when one lands.")
+if _status.get("last_checked"):
+    try:
+        _checked = date.fromisoformat(_status["last_checked"])
+        st.sidebar.caption(
+            f"Last successful refresh check: "
+            f"{_checked.strftime('%d %b %Y')} (Toronto).")
+    except ValueError:
+        pass
 
 if view == "Trends (all months)":
-    st.title("📈 Month-over-month trends")
-    df = all_kpis()
+    st.title("📈 Snapshot-over-snapshot trends")
+    st.caption("Points sit at their snapshot month on a real date axis — "
+               "Inside Airbnb now publishes quarterly, so wider gaps "
+               "between points are wider gaps in time, and the lines "
+               "connect snapshots rather than interpolating months "
+               "that were never published.")
+    df = with_snapshot_dates(all_kpis())
     order = list(MONTHS)
-    df["month"] = pd.Categorical(df["month"], categories=order, ordered=True)
-    df = df.sort_values("month")
 
     metrics = {
         "entire_med": "Entire-home median ($/night)",
@@ -802,24 +877,25 @@ if view == "Trends (all months)":
     }
     cols = st.columns(2)
     for i, (col, label) in enumerate(metrics.items()):
-        fig = px.line(df, x="month", y=col, markers=True, title=label)
+        fig = px.line(df, x="snapshot_date", y=col, markers=True,
+                      title=label, hover_name="month")
+        trend_axis(fig, order)
         fig.update_layout(margin=dict(l=20, r=20, t=40, b=20), height=280)
         cols[i % 2].plotly_chart(fig, use_container_width=True)
 
-    st.dataframe(df.set_index("month"), use_container_width=True)
+    st.dataframe(df.drop(columns="snapshot_date").set_index("month"),
+                 use_container_width=True)
     st.caption("Each value is recomputed live from that month's SQLite database "
                "with the same window-function median semantics as sql/03_analysis.sql.")
 
     st.subheader("Overall median price — all room types")
-    overall = pd.DataFrame(
+    overall = with_snapshot_dates(pd.DataFrame(
         {"month": order,
-         "median": [overall_median(m) for m in order]})
-    overall["month"] = pd.Categorical(overall["month"], categories=order,
-                                      ordered=True)
-    overall = overall.sort_values("month")
-    fig = px.line(overall, x="month", y="median", markers=True,
-                  labels={"median": "$/night"},
+         "median": [overall_median(m) for m in order]}))
+    fig = px.line(overall, x="snapshot_date", y="median", markers=True,
+                  labels={"median": "$/night"}, hover_name="month",
                   title="Overall median nightly price (all room types)")
+    trend_axis(fig, order)
     fig.update_layout(margin=dict(l=20, r=20, t=40, b=20), height=280)
     st.plotly_chart(fig, use_container_width=True)
 
@@ -831,12 +907,12 @@ if view == "Trends (all months)":
         for _, r in rm.iterrows():
             mix_rows.append({"month": m, "room_type": r["room_type"],
                              "share": 100.0 * r["listings"] / total})
-    mix = pd.DataFrame(mix_rows)
-    mix["month"] = pd.Categorical(mix["month"], categories=order, ordered=True)
-    mix = mix.sort_values("month")
-    fig = px.line(mix, x="month", y="share", color="room_type", markers=True,
+    mix = with_snapshot_dates(pd.DataFrame(mix_rows))
+    fig = px.line(mix, x="snapshot_date", y="share", color="room_type",
+                  markers=True, hover_name="month",
                   labels={"share": "% of listings", "room_type": "Room type"},
                   title="Listing mix by room type")
+    trend_axis(fig, order)
     fig.update_layout(margin=dict(l=20, r=20, t=40, b=20), height=280)
     st.plotly_chart(fig, use_container_width=True)
 
@@ -851,14 +927,13 @@ if view == "Trends (all months)":
             if n in nb.index:
                 traj_rows.append({"month": m, "neighbourhood": n,
                                   "median": float(nb.loc[n, "median_price"])})
-    traj = pd.DataFrame(traj_rows)
-    traj["month"] = pd.Categorical(traj["month"], categories=order,
-                                   ordered=True)
-    traj = traj.sort_values("month")
-    fig = px.line(traj, x="month", y="median", color="neighbourhood",
-                  markers=True, labels={"median": "$/night",
-                                        "neighbourhood": "Neighbourhood"},
+    traj = with_snapshot_dates(pd.DataFrame(traj_rows))
+    fig = px.line(traj, x="snapshot_date", y="median", color="neighbourhood",
+                  markers=True, hover_name="month",
+                  labels={"median": "$/night",
+                          "neighbourhood": "Neighbourhood"},
                   title="Neighbourhood median price over time")
+    trend_axis(fig, order)
     fig.update_layout(margin=dict(l=20, r=20, t=40, b=20), height=320)
     st.plotly_chart(fig, use_container_width=True)
     piv = traj.pivot(index="neighbourhood", columns="month", values="median")
@@ -876,22 +951,39 @@ if view == "Trends (all months)":
     st.stop()
 
 if view == "Registered vs listed":
-    st.title("🏛️ Registered vs listed")
-    st.caption("How many of Toronto's short-term rentals are actually "
+    st.title("🏛️ Registered vs listed — November 2026 comparison")
+    st.caption("How many of Toronto's short-term rentals were actually "
                "registered with the city? The City of Toronto requires every "
                "short-term rental operator to register (Municipal Code "
                "Chapter 547). This page compares that official registry "
                "against the Airbnb listings in this dashboard.")
-    reg = load_registry()
+    st.info(f"**Fixed snapshot comparison — not a live page.** Every "
+            f"number below describes one pairing: the City registry as "
+            f"pulled {REGISTRY_DATE} against the "
+            f"{REGISTRY_LISTINGS_VIEW} Inside Airbnb snapshot (AirDNA "
+            f"cross-check: Oct 2026). It is not updated as the registry "
+            f"or newer snapshots change, so read it as November 2026 "
+            f"evidence, not today's compliance picture.")
+    try:
+        reg = load_registry()
+    except Exception as e:
+        st.error(f"The frozen registry data can't be read ({e}). "
+                 "The rest of the dashboard is unaffected.")
+        st.stop()
+    if REGISTRY_LISTINGS_VIEW not in MONTHS:
+        st.error(f"The {REGISTRY_LISTINGS_VIEW} snapshot this frozen "
+                 "comparison is pinned to is no longer in the "
+                 "dashboard, so the page can't render honestly.")
+        st.stop()
     n_reg = len(reg)
-    n_list = kpis(LATEST)["listings"]
+    n_list = kpis(REGISTRY_LISTINGS_VIEW)["listings"]
     coverage = 100.0 * n_reg / n_list
     airdna_cov = 100.0 * n_reg / AIRDNA_LISTINGS
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Active registrations", f"{n_reg:,}",
               help=f"City of Toronto STR registry, {REGISTRY_DATE}.")
-    c2.metric(f"Airbnb listings ({LATEST})", f"{n_list:,}")
+    c2.metric(f"Airbnb listings ({REGISTRY_LISTINGS_VIEW})", f"{n_list:,}")
     c3.metric("Registered share of listings", f"≤{coverage:.1f}%",
               help="Upper bound, not a compliance rate — see below.")
     c4.metric("Registered share of AirDNA active listings",
@@ -934,14 +1026,15 @@ if view == "Registered vs listed":
                  labels={"ward_name": "", "registrations": "Registrations"},
                  title="Top 10 wards by active registrations")
     st.plotly_chart(fig, use_container_width=True)
-    st.write(f"Spadina-Fort York alone holds "
+    st.write(f"{wards.iloc[0]['ward_name']} alone holds "
              f"{int(wards.iloc[0]['registrations']):,} registrations "
              f"({wards.iloc[0]['share_pct']:.1f}%); the top 3 wards hold "
              f"{int(wards.head(3)['registrations'].sum()):,} "
              f"({wards.head(3)['share_pct'].sum():.1f}%). The same downtown "
-             "core tops Inside Airbnb too — Waterfront Communities-The "
-             "Island is its largest neighbourhood (2,946 listings, 17.6% of "
-             "priced supply) and sits inside Spadina-Fort York.")
+             "core topped Inside Airbnb in September 2026 too — "
+             "Waterfront Communities-The Island was its largest "
+             "neighbourhood (2,946 listings, 17.6% of priced supply) and "
+             "sits inside Spadina-Fort York.")
     st.dataframe(wards.head(10).rename(columns={
         "ward_name": "Ward", "registrations": "Registrations",
         "share_pct": "Share %"}),
@@ -956,7 +1049,8 @@ if view == "Registered vs listed":
              f"{int(top_addr.head(8)['registrations'].sum()):,} "
              f"registrations "
              f"({100.0 * top_addr.head(8)['registrations'].sum() / n_reg:.1f}% "
-             "of the registry). Every one is a downtown condominium tower — "
+             "of the registry). In the November 2026 pull every one of "
+             "those addresses is a downtown condominium tower — "
              "registration concentrates building by building, not evenly "
              "across the city.")
 
@@ -972,14 +1066,15 @@ if view == "Registered vs listed":
              "of the registry — the registered market is roughly half "
              "multi-unit buildings, half houses. (Inside Airbnb's cut is "
              "different — room type, not property type — so the mixes are "
-             "not directly comparable: 67.9% of September listings were "
-             "entire homes/apts and 31.7% private rooms.)")
+             "not directly comparable: in the frozen September 2026 "
+             "snapshot, 67.9% of listings were entire homes/apts and "
+             "31.7% private rooms.)")
     st.dataframe(mix.rename(columns={
         "property_type": "Property type", "registrations": "Registrations",
         "share_pct": "Share %"}),
         use_container_width=True, hide_index=True)
 
-    st.subheader("Reading the 38.9% honestly")
+    st.subheader(f"Reading the {coverage:.1f}% honestly")
     st.markdown(
         "- It is an **upper bound**. The registry includes Vrbo-only "
         "operators and B&Bs, and some Airbnb listings in the September "
@@ -996,18 +1091,22 @@ if view == "Registered vs listed":
         "of the listing stock under any definition**.")
     st.caption(f"Sources: [City of Toronto Open Data — Short Term Rentals "
                f"Registration]({REGISTRY_SOURCE}) (daily refresh; this pull "
-               f"{REGISTRY_DATE}, CC BY-style open licence), [Inside Airbnb]"
+               f"{REGISTRY_DATE}, CC BY-style open licence; frozen pull, "
+               "not refreshed), [Inside Airbnb]"
                "(https://insideairbnb.com/get-the-data/) September 2026, "
                "[AirDNA Toronto]"
                "(https://www.airdna.co/vacation-rental-data/app/ca/ontario). "
                "Full write-up: docs/str-registry-comparison-2026-11.md.")
     with st.expander("How this page is built"):
         st.caption("No SQL runs at page load for this page: the registry is "
-                   "a committed CSV (dashboard/data/str_registrations.csv) "
-                   "and the ward, property-mix and address tables are "
-                   "pandas group-bys over it, cached with @st.cache_data. "
-                   "The Airbnb listing count is the live KPI query for the "
-                   "latest snapshot.")
+                   "a committed, frozen CSV "
+                   "(dashboard/data/str_registrations.csv, "
+                   f"{REGISTRY_DATE} pull) and the ward, property-mix and "
+                   "address tables are pandas group-bys over it, cached "
+                   "with @st.cache_data. The Airbnb listing count is the "
+                   f"KPI query for the pinned {REGISTRY_LISTINGS_VIEW} "
+                   "snapshot — deliberately not the latest snapshot, so "
+                   "newer data can't silently rewrite this comparison.")
     st.stop()
 
 # The tab bar is created only here, for single-month views: the Trends
@@ -1071,18 +1170,19 @@ with tab_over:
              "the window-function query above (bound table = the snapshot's "
              "listings view).")
 
-    st.subheader("Month-over-month headline metrics")
-    df = all_kpis()
+    st.subheader("Snapshot-over-snapshot headline metrics")
+    df = with_snapshot_dates(all_kpis())
     order = MONTH_ORDER
-    df["month"] = pd.Categorical(df["month"], categories=order, ordered=True)
-    df = df.sort_values("month")
-    melted = df.melt(id_vars="month", value_vars=["entire_med", "private_med"])
+    melted = df.melt(id_vars=["month", "snapshot_date"],
+                     value_vars=["entire_med", "private_med"])
     melted["variable"] = melted["variable"].map(
         {"entire_med": "Entire home/apt", "private_med": "Private room"})
     fig = px.line(melted,
-                  x="month", y="value", color="variable", markers=True,
+                  x="snapshot_date", y="value", color="variable",
+                  markers=True, hover_name="month",
                   labels={"value": "$/night", "variable": "Room type"},
-                  title="Median nightly price over time")
+                  title="Median nightly price by snapshot")
+    trend_axis(fig, order)
     st.plotly_chart(fig, use_container_width=True)
     _ksql, _kparams = kpi_query(view)
     view_sql(_ksql + (f"\n-- bound parameter: {_kparams[0]}" if _kparams else ""),
@@ -1188,8 +1288,16 @@ with tab_hosts:
                  labels={"band": "", "avg_price": "Avg $/night"},
                  title="Avg nightly price by host portfolio size")
     col2.plotly_chart(fig, use_container_width=True)
-    st.caption("Single-listing hosts price highest; multi-listing professionals "
-               "compete on volume — the self-join behind this is query A8.")
+    _top_band = hc.loc[hc["avg_price"].idxmax()]
+    _band_label = {"1 listing": "single-listing",
+                   "2–5 listings": "2–5-listing",
+                   "6+ listings": "6+-listing"}.get(
+                       _top_band["band"], _top_band["band"])
+    st.caption(f"In the {view} snapshot, {_band_label} hosts have "
+               f"the highest average nightly price "
+               f"(${_top_band['avg_price']:,.2f}) — computed from the "
+               "chart above, so it moves with the data. The self-join "
+               "behind this is query A8.")
     view_sql(host_concentration_sql(view))
 
     st.subheader("Professionalization trend — all snapshots")
@@ -1204,7 +1312,7 @@ with tab_hosts:
     t2.metric("Listings with hosts running ≥5", f"{cur['pct_5plus']:.1f}%")
     t3.metric("Single-listing hosts", f"{cur['pct_single']:.1f}%")
     t4.metric("Entire-home share", f"{cur['pct_entire']:.1f}%")
-    melt = trend.melt(id_vars="month",
+    melt = trend.melt(id_vars=["month", "snapshot_date"],
                       value_vars=["pct_multi", "pct_5plus", "pct_single",
                                   "pct_entire"])
     melt["variable"] = melt["variable"].map({
@@ -1212,9 +1320,12 @@ with tab_hosts:
         "pct_5plus": "Host has ≥5 listings",
         "pct_single": "Single-listing host",
         "pct_entire": "Entire home/apt"})
-    fig = px.line(melt, x="month", y="value", color="variable", markers=True,
+    fig = px.line(melt, x="snapshot_date", y="value", color="variable",
+                  markers=True, hover_name="month",
                   labels={"value": "% of listings", "variable": ""},
-                  title="Share of listings by host portfolio size — Jun → Sep 2026")
+                  title="Share of listings by host portfolio size — "
+                        f"{MONTH_ORDER[0]} → {LATEST}")
+    trend_axis(fig, MONTH_ORDER)
     st.plotly_chart(fig, use_container_width=True)
     view_sql(host_size_sql(LATEST),
              "Run once per snapshot month (the bound table changes per "
@@ -1315,19 +1426,25 @@ with tab_occ:
              "Medians use the window-function pattern: each window's "
              "ROW_NUMBER ordering picks the middle listing(s) per group.")
 
+    st.subheader("August 2026 deep-dive — calendar-derived unavailability")
+    st.caption("Fixed August 2026 snapshot analysis. The refresh "
+               "downloads listings only, so this calendar deep-dive does "
+               "not update with newer snapshots — it is kept as a "
+               "labelled, dated study, not current data.")
     if view != "August 2026":
-        st.warning("📅 Calendar data exists for the **August 2026** snapshot only. "
-                   "Switch the snapshot selector to August 2026 to see "
-                   "calendar-derived unavailability analysis.")
+        st.warning("📅 The calendar deep-dive exists for the **August 2026** "
+                   "snapshot only. Switch the snapshot selector to "
+                   "August 2026 to see it.")
     else:
         true_occ = city_true_occupancy(view)
         st.metric("City-wide calendar unavailability (upper bound on occupancy, next 365 days)",
                   f"{true_occ}%")
-        st.caption("Inside Airbnb's `estimated_occupancy_l365d` field puts this at "
+        st.caption("In the August 2026 snapshot, Inside Airbnb's "
+                   "`estimated_occupancy_l365d` field puts this at "
                    "~20% — the calendar shows roughly **2.4×** more unavailable "
                    "days. Unavailable days mix bookings with host blocks (seasonal "
-                   "closures, owner use), so this is an upper bound on true "
-                   "occupancy, not booked occupancy.")
+                   "closures, owner use), so this is calendar unavailability — "
+                   "an upper bound on occupancy, not booked occupancy.")
         view_sql(city_true_occupancy_sql(view))
         occ = true_occupancy_by_nb(view)
         fig = go.Figure()
@@ -1353,22 +1470,43 @@ with tab_occ:
 
 with tab_rev:
     st.header(f"Reviews — {view}")
+    st.subheader("August 2026 deep-dive — review-level analysis")
+    st.caption("Fixed August 2026 snapshot analysis. The refresh "
+               "downloads listings only, so this review deep-dive does "
+               "not update with newer snapshots — it is kept as a "
+               "labelled, dated study, not current data.")
     if view != "August 2026":
-        st.warning("💬 Review-level data exists for the **August 2026** snapshot only. "
-                   "Switch the snapshot selector to August 2026 to explore review trends.")
+        st.warning("💬 The review deep-dive exists for the **August 2026** "
+                   "snapshot only. Switch the snapshot selector to "
+                   "August 2026 to explore it.")
     else:
         rv = review_volume(view)
         fig = px.line(rv, x="review_month", y="reviews", markers=True,
                       labels={"review_month": "", "reviews": "Reviews"},
                       title="Review volume by month (Jan 2023 → Aug 2026)")
         st.plotly_chart(fig, use_container_width=True)
-        st.caption("Clear summer seasonality every year; 2026 volume is far above "
-                   "prior years — review activity is accelerating.")
+        _rv = rv.copy()
+        _rv["year"] = _rv["review_month"].str[:4].astype(int)
+        _rv["mon"] = _rv["review_month"].str[5:7].astype(int)
+        _jan_aug = (_rv[_rv["mon"] <= 8].groupby("year")["reviews"].sum())
+        _y2026 = int(_jan_aug.get(2026, 0))
+        _prior = _jan_aug.drop(index=2026, errors="ignore")
+        if len(_prior) and _y2026:
+            _best_prior_year = int(_prior.idxmax())
+            st.caption(
+                f"August 2026 snapshot: January–August 2026 saw "
+                f"{_y2026:,} reviews, vs {_prior.max():,.0f} in the "
+                f"strongest prior Jan–Aug ({_best_prior_year}) in this "
+                f"series — computed from the chart data above. Summer "
+                f"peaks are visible each year.")
+        else:
+            st.caption("August 2026 snapshot review volume by month.")
         view_sql(review_volume_sql(view),
                  "Bundle mode reads the precomputed review_volume table, "
                  "built from this query at bundle time.")
 
-        st.subheader("What do guests talk about? 2023 vs 2026")
+        st.subheader("August 2026 deep-dive: what do guests talk about? "
+                     "2023 vs 2026")
         tw = pd.read_csv(BASE / "data" / "top_words.csv")
         t23 = tw[tw["year"] == 2023].head(20).sort_values("count")
         t26 = tw[tw["year"] == 2026].head(20).sort_values("count")
@@ -1377,9 +1515,10 @@ with tab_rev:
                                title="Top review words — 2023"), use_container_width=True)
         c2.plotly_chart(px.bar(t26, x="count", y="word", orientation="h",
                                title="Top review words — 2026"), use_container_width=True)
-        st.caption("Vocabulary is remarkably stable: hospitality words "
-                   "(helpful, friendly, hosts) and place words (space, house, area) "
-                   "dominate both years. Precomputed once into "
+        _overlap = len(set(t23["word"]) & set(t26["word"]))
+        st.caption(f"August 2026 deep-dive: {_overlap} of the top 20 "
+                   "review words appear in both 2023 and 2026 (computed "
+                   "from the charts above). Precomputed once into "
                    "`dashboard/data/top_words.csv` — the 447k-comment scan never "
                    "runs at page load.")
         with st.expander("View SQL"):
@@ -1389,7 +1528,7 @@ with tab_rev:
                        "`dashboard/data/top_words.csv`. There is no live SQL "
                        "to show.")
 
-        st.subheader("Fastest review velocity")
+        st.subheader("Fastest review velocity (August 2026 snapshot)")
         st.dataframe(review_velocity(view), use_container_width=True)
         view_sql(review_velocity_sql(view),
                  "Bundle mode reads the precomputed velocity_top table, built "

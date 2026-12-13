@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-12-12 (Tier 2)
+
+- Release detection now probes every day of the month (mid-month days
+  first) instead of only days 12–18, so a quarterly drop dated outside
+  that window can't be missed. Only a clean 404 counts as "no
+  release": 403/network/5xx probe failures exit non-zero with a clear
+  log instead of silent success. Every successful check stamps
+  `dashboard/data/refresh_status.json` (Toronto date) and pushes it,
+  keeping the sidebar's last-checked line honest.
+- Sidebar dating is data-driven: latest snapshot + quarterly cadence +
+  last successful refresh check. The "next data update: 20th" promise
+  and the September-gated note are gone; nothing goes stale on its own.
+- Trend charts (Trends page, Overview headline, host
+  professionalization) plot against real snapshot dates with every
+  snapshot labelled, retitled snapshot-over-snapshot — a quarterly
+  Sep→Dec gap now spans three months of axis.
+- "Registered vs listed" is frozen and labelled as a fixed November
+  2026 comparison (23 Nov 2026 registry vs September 2026 listings,
+  pinned — newer snapshots can't rewrite it). Registry CSV is
+  schema-validated and tracked in the push lists.
+- August 2026 calendar/reviews content is labelled an August 2026
+  deep-dive (fixed snapshot) wherever it appears.
+- Interpretive captions that new data could flip (host price ranking,
+  review volume, top-words overlap) are now computed from the
+  displayed data. September 2026 headline numbers unchanged (22,050
+  listings; entire-home median $230; private-room median $81; overall
+  median $161). Occupancy framing unchanged: calendar unavailability
+  is an upper bound on occupancy.
+
 ## 2026-12-12
 
 - Refresh pipeline hardened ahead of the December quarterly drop. The
