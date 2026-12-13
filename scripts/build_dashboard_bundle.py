@@ -6,15 +6,23 @@ The full project databases (incl. the 1.2GB August db with 8.1M calendar
 rows) are gitignored and far too big to ship. This script extracts only what
 the dashboard needs:
 
-  * listings_slim — one row per listing for the 4 monthly snapshots
-    (~88k rows), with a `month` discriminator ('2026-06' … '2026-09').
+  * listings_slim — one row per listing for every monthly snapshot found
+    in data/, with a `month` discriminator ('2026-06', '2026-07', …).
   * Precomputed August-only aggregates (calendar_*, review_volume,
     velocity_top) so the dashboard never touches the raw calendar/reviews
     tables at page load.
-  * monthly_kpis — 4 rows of full-precision headline metrics.
+  * monthly_kpis — one row per snapshot of full-precision headline metrics.
+
+Snapshots are discovered from data/airbnb_toronto_YYYY_MM.db filenames
+(the legacy airbnb_toronto.db is June 2026), so a refresh that builds a
+new month's db registers it in the bundle with no edit here. The bundle
+is built to a temp file and atomically renamed over the old one, so a
+failed build never destroys the working bundle.
 
 Run from the project root:  python3 scripts/build_dashboard_bundle.py
 """
+import os
+import re
 import sqlite3
 import sys
 from pathlib import Path
@@ -23,12 +31,20 @@ ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 OUT = ROOT / "dashboard" / "data" / "market_summary.db"
 
-SNAPSHOTS = [
-    ("2026-06", "airbnb_toronto.db"),
-    ("2026-07", "airbnb_toronto_2026_07.db"),
-    ("2026-08", "airbnb_toronto_2026_08.db"),
-    ("2026-09", "airbnb_toronto_2026_09.db"),
-]
+
+def discover_snapshots() -> list[tuple[str, str]]:
+    """[(month_code, db_filename)] for every snapshot db in data/, sorted."""
+    found = {}
+    if (DATA / "airbnb_toronto.db").exists():
+        found["2026-06"] = "airbnb_toronto.db"
+    for db in sorted(DATA.glob("airbnb_toronto_*.db")):
+        m = re.fullmatch(r"airbnb_toronto_(\d{4})_(\d{2})\.db", db.name)
+        if m:
+            found[f"{m.group(1)}-{m.group(2)}"] = db.name
+    return sorted(found.items())
+
+
+SNAPSHOTS = discover_snapshots()
 
 LISTING_COLS = [
     "id", "name", "neighbourhood_cleansed", "room_type", "property_type",
@@ -67,9 +83,19 @@ SELECT
 
 
 def main() -> int:
-    if OUT.exists():
-        OUT.unlink()
-    out = sqlite3.connect(OUT)
+    if not SNAPSHOTS:
+        print(f"ERROR: no snapshot dbs found in {DATA}", file=sys.stderr)
+        return 1
+    if "2026-08" not in dict(SNAPSHOTS):
+        print("ERROR: August 2026 snapshot missing (calendar/reviews "
+              "aggregates are built from it)", file=sys.stderr)
+        return 1
+    print("snapshots: " + ", ".join(code for code, _ in SNAPSHOTS))
+    # Build beside the live bundle and rename over it only on success, so a
+    # failed build leaves the working bundle untouched.
+    tmp = OUT.with_name(OUT.name + ".tmp")
+    tmp.unlink(missing_ok=True)
+    out = sqlite3.connect(tmp)
     cur = out.cursor()
 
     # --- listings_slim -------------------------------------------------------
@@ -80,15 +106,23 @@ def main() -> int:
         src = DATA / fname
         if not src.exists():
             print(f"ERROR: missing source db {src}", file=sys.stderr)
+            out.close()
+            tmp.unlink(missing_ok=True)
             return 1
         # schema check on a separate connection (avoids locking `src` for DETACH)
         chk = sqlite3.connect(f"file:{src}?mode=ro", uri=True)
         have = [r[1] for r in chk.execute("PRAGMA table_info(listings)")]
+        n_rows = (chk.execute("SELECT COUNT(*) FROM listings").fetchone()[0]
+                  if have else 0)
         chk.close()
         missing = [c for c in LISTING_COLS if c not in have]
-        if missing:
-            print(f"ERROR: {fname} listings table missing columns: {missing}",
+        if missing or n_rows == 0:
+            print(f"ERROR: {fname} listings table missing columns: {missing} "
+                  f"(rows={n_rows}) — refusing to build a bundle from a "
+                  f"partial snapshot; existing bundle left untouched",
                   file=sys.stderr)
+            out.close()
+            tmp.unlink(missing_ok=True)
             return 1
         cur.execute("ATTACH DATABASE ? AS src", (str(src),))
         cols = ", ".join(LISTING_COLS)
@@ -214,6 +248,7 @@ def main() -> int:
     out.commit()
     out.execute("VACUUM")
     out.close()
+    os.replace(tmp, OUT)  # atomic: readers never see a half-built bundle
 
     size_mb = OUT.stat().st_size / 1e6
     print(f"\nBundle written: {OUT}  ({size_mb:.1f} MB)")

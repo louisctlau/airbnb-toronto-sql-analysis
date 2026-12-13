@@ -5,9 +5,10 @@ Runs the full pipeline for the newest available Inside Airbnb Toronto
 snapshot: detect the latest release, download listings.csv.gz, build a
 SQLite db, run the exploration + analysis queries, regenerate charts,
 write a findings report skeleton (numbers only — prose gets a human
-pass later), update the README, commit locally, and push to GitHub
-through the API-based route (git-over-HTTPS does not work with the
-stored credential).
+pass later), rebuild the dashboard bundle (so the live Streamlit app
+shows the new snapshot — the app discovers months from the bundle),
+update the README, commit locally, and push to GitHub through the
+API-based route (git-over-HTTPS does not work with the stored credential).
 
 Usage:
     python3 scripts/refresh_month.py            # process the newest available month
@@ -15,7 +16,10 @@ Usage:
     python3 scripts/refresh_month.py --dry-run   # everything except GitHub push + README write
 
 Stdlib only (plus sqlite3 + the repo's existing matplotlib dep for charts).
-Idempotent: re-running for an already-processed month exits cleanly.
+Retryable: a state file (logs/refresh-<month>.state.json) records
+in_progress / failed / complete. Only "complete" (written after a
+successful push) skips a month; any partial state is retried on the
+next run and failures exit non-zero — a failed run never stalls silently.
 """
 from __future__ import annotations
 
@@ -24,6 +28,7 @@ import base64
 import gzip
 import json
 import logging
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -137,11 +142,73 @@ def month_paths(release: str) -> dict:
         "findings": DOCS / f"findings-{ym}.md",
         "metrics": DOCS / f"metrics-{ym}.json",
         "charts_dir": DOCS / "charts" / ym,
+        "state": LOGS / f"refresh-{ym}.state.json",
     }
 
 
+# --------------------------------------------------------------------------
+# run state: complete months skip; anything else retries
+# --------------------------------------------------------------------------
+def read_state(paths: dict) -> dict:
+    try:
+        return json.loads(paths["state"].read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def write_state(paths: dict, status: str, log: logging.Logger,
+                error: str | None = None) -> None:
+    LOGS.mkdir(exist_ok=True)
+    state = {"month": paths["month"], "release": paths["release"],
+             "status": status, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+    if error:
+        state["error"] = error
+    paths["state"].write_text(json.dumps(state, indent=2), encoding="utf-8")
+    log.info("state %s -> %s", paths["month"], status)
+
+
+def check_download(dest: Path) -> str:
+    """'ok' | 'corrupt' | 'header_mismatch' for an existing listings.csv.gz."""
+    try:
+        with gzip.open(dest, "rt", encoding="utf-8") as f:
+            header = f.readline().rstrip("\n")
+    except Exception:
+        return "corrupt"
+    canonical = DATA / "listings-2026-09.csv"
+    if canonical.exists():
+        ref_header = canonical.open(encoding="utf-8").readline().rstrip("\n")
+        if header != ref_header:
+            return "header_mismatch"
+    return "ok"
+
+
+def _decompress(dest: Path, log: logging.Logger) -> None:
+    csv_path = dest.with_suffix("").with_suffix(".csv")  # listings-2026-10.csv
+    with gzip.open(dest, "rb") as src, open(csv_path, "wb") as f:
+        shutil.copyfileobj(src, f, length=1024 * 1024)
+    log.info("decompressed to %s", csv_path.name)
+
+
 def download_release(release: str, dest: Path, log: logging.Logger) -> None:
-    """Download listings.csv.gz with one retry; validate gzip + header schema."""
+    """Download listings.csv.gz with one retry; validate gzip + header schema.
+
+    Retry-safe: a valid file from a previous partial run is reused, a
+    corrupt one is deleted and re-downloaded, and a header mismatch
+    (schema change) fails loudly on every run until a human adapts.
+    """
+    if dest.exists():
+        status = check_download(dest)
+        if status == "ok":
+            log.info("reusing existing valid download %s (%d bytes)",
+                     dest.name, dest.stat().st_size)
+            _decompress(dest, log)
+            return
+        if status == "header_mismatch":
+            log.error("header mismatch vs 2026-09 snapshot in existing %s — "
+                      "schema change? exiting 1", dest.name)
+            sys.exit(1)
+        log.warning("existing %s is corrupt — deleting and re-downloading", dest.name)
+        dest.unlink()
     url = f"{IA_BASE}/{release}/data/listings.csv.gz"
     for attempt in (1, 2):
         try:
@@ -156,26 +223,17 @@ def download_release(release: str, dest: Path, log: logging.Logger) -> None:
                 log.error("download failed twice — exiting 1")
                 sys.exit(1)
             time.sleep(5)
-    # validate: gzip integrity + 90-column header identical to a known snapshot
-    try:
-        with gzip.open(dest, "rt", encoding="utf-8") as f:
-            header = f.readline().rstrip("\n")
-    except Exception as e:
-        log.error("gzip corrupt: %s — exiting 1", e)
+    status = check_download(dest)
+    if status == "corrupt":
+        log.error("gzip corrupt after download — deleting, exiting 1 "
+                  "(next run re-downloads)")
         dest.unlink(missing_ok=True)
         sys.exit(1)
-    canonical = DATA / "listings-2026-09.csv"
-    ref_header = canonical.open(encoding="utf-8").readline().rstrip("\n") if canonical.exists() else None
-    ncols = len(header.split(","))
-    if ref_header is not None and header != ref_header:
-        log.error("header mismatch vs 2026-09 snapshot (%d vs 90 expected cols) — exiting 1", ncols)
+    if status == "header_mismatch":
+        log.error("header mismatch vs 2026-09 snapshot — schema change? exiting 1")
         sys.exit(1)
-    log.info("download OK: %d bytes, header has %d columns", dest.stat().st_size, ncols)
-    # keep the decompressed csv too (matches existing months)
-    csv_path = dest.with_suffix("").with_suffix(".csv")  # listings-2026-10.csv
-    with gzip.open(dest, "rb") as src, open(csv_path, "wb") as f:
-        shutil.copyfileobj(src, f, length=1024 * 1024)
-    log.info("decompressed to %s", csv_path.name)
+    log.info("download OK: %d bytes", dest.stat().st_size)
+    _decompress(dest, log)
 
 
 # --------------------------------------------------------------------------
@@ -239,6 +297,39 @@ def run_charts(paths: dict, log: logging.Logger) -> None:
         sys.exit(1)
     log.info("charts OK: %s", ", ".join(p.name for p in pngs))
     log.info("chart script printed:\n%s", proc.stdout.strip()[-2000:])
+
+
+def rebuild_dashboard_bundle(paths: dict, log: logging.Logger) -> None:
+    """Rebuild dashboard/data/market_summary.db and verify the new month is in it.
+
+    The bundle builder discovers snapshot dbs in data/ and the dashboard
+    app discovers months from the bundle, so this is the step that makes
+    the live app show the new snapshot. Failure exits 1 (retryable: the
+    builder writes atomically, so the old bundle stays live meanwhile).
+    """
+    cmd = [sys.executable, str(SCRIPTS / "build_dashboard_bundle.py")]
+    log.info("rebuilding dashboard bundle: %s", " ".join(cmd))
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1200, cwd=ROOT)
+    if proc.returncode != 0:
+        log.error("dashboard bundle rebuild failed:\n%s\n%s",
+                  proc.stdout[-2000:], proc.stderr[-3000:])
+        sys.exit(1)
+    log.info("bundle builder printed:\n%s", proc.stdout.strip()[-2000:])
+    bundle = ROOT / "dashboard" / "data" / "market_summary.db"
+    con = sqlite3.connect(f"file:{bundle}?mode=ro", uri=True)
+    try:
+        row = con.execute("SELECT listings FROM monthly_kpis WHERE month = ?",
+                          (paths["month"],)).fetchone()
+        months = [r[0] for r in con.execute(
+            "SELECT month FROM monthly_kpis ORDER BY month")]
+    finally:
+        con.close()
+    if row is None or not row[0]:
+        log.error("bundle rebuilt but %s missing/empty in monthly_kpis "
+                  "(months present: %s) — exiting 1", paths["month"], months)
+        sys.exit(1)
+    log.info("dashboard bundle OK: months %s; %s has %d listings",
+             months, paths["month"], row[0])
 
 
 # --------------------------------------------------------------------------
@@ -647,7 +738,8 @@ def update_readme(paths: dict, metrics: dict, log: logging.Logger) -> None:
     lines = text.splitlines(keepends=True)
     insert_at = None
     for i, ln in enumerate(lines):
-        if ln.startswith("| September 2026 |") or ln.startswith("| August 2026 |"):
+        # any snapshots-table row: "| December 2026 | 2026-12-16 | ..."
+        if re.match(r"\| [A-Z][a-z]+ \d{4} \| \d{4}-\d{2}-\d{2} \|", ln):
             insert_at = i + 1  # keep updating to the LAST month row seen
     if insert_at is not None:
         lines.insert(insert_at, row)
@@ -697,23 +789,46 @@ def update_readme(paths: dict, metrics: dict, log: logging.Logger) -> None:
 # 6. local git commit
 # --------------------------------------------------------------------------
 def git_commit(paths: dict, log: logging.Logger) -> None:
+    # NOTE: docs/metrics-<month>.json is deliberately NOT tracked — it is
+    # gitignored and only read locally (previous_metrics) for report diffs;
+    # nothing reads it from the repo. Naming an ignored path in `git add`
+    # exits 1, which is what killed the December refresh at this step.
     tracked = [
         str(paths["setup_sql"]), str(paths["query_output"]), str(paths["findings"]),
-        str(paths["metrics"]), "README.md",
+        "README.md", "CHANGELOG.md",
+        "dashboard/app.py", "dashboard/data/market_summary.db",
         *[str(p) for p in sorted(paths["charts_dir"].glob("*.png"))],
         "scripts/refresh_month.py", "scripts/refresh_month.md",
+        "scripts/build_dashboard_bundle.py",
     ]
     rel = [str(Path(p).relative_to(ROOT)) if Path(p).is_absolute() else p for p in tracked]
     existing = [p for p in rel if (ROOT / p).exists()]
-    subprocess.run(["git", "add", *existing], cwd=ROOT, check=True)
-    status = subprocess.run(["git", "status", "--porcelain"], cwd=ROOT,
-                            capture_output=True, text=True).stdout.strip()
-    if not status:
+    # Belt and braces: never hand git an ignored path, even if the list
+    # above grows one later.
+    ignored = subprocess.run(["git", "check-ignore", *existing], cwd=ROOT,
+                             capture_output=True, text=True).stdout.split()
+    if ignored:
+        log.warning("skipping gitignored paths in local commit: %s", ignored)
+        existing = [p for p in existing if p not in set(ignored)]
+    add = subprocess.run(["git", "add", *existing], cwd=ROOT,
+                         capture_output=True, text=True)
+    if add.returncode != 0:
+        log.error("git add failed (rc=%d):\n%s", add.returncode, add.stderr[-2000:])
+        sys.exit(1)
+    # Only staged changes count — unrelated dirty files in the tree must
+    # not trigger (or break) this commit.
+    staged = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=ROOT)
+    if staged.returncode == 0:
         log.info("nothing new to commit locally")
         return
-    subprocess.run(["git", "commit", "-m",
-                    f"Add {paths['label']} snapshot analysis (automated refresh)"],
-                   cwd=ROOT, check=True, capture_output=True, text=True)
+    commit = subprocess.run(
+        ["git", "commit", "-m",
+         f"Add {paths['label']} snapshot analysis (automated refresh)"],
+        cwd=ROOT, capture_output=True, text=True)
+    if commit.returncode != 0:
+        log.error("git commit failed (rc=%d):\n%s%s",
+                  commit.returncode, commit.stdout[-1000:], commit.stderr[-2000:])
+        sys.exit(1)
     log.info("local git commit created")
 
 
@@ -814,13 +929,49 @@ def main() -> None:
         log = setup_logging(paths["month"])
     log.info("detected release %s (%s)", release, paths["label"])
 
-    # idempotency: already processed
-    if paths["csv_gz"].exists() or paths["findings"].exists():
-        log.info("%s already processed (csv_gz=%s, findings=%s) — skipping cleanly",
-                 paths["month"], paths["csv_gz"].exists(), paths["findings"].exists())
+    # Idempotency guard: only a month whose state file says "complete"
+    # (written after a successful push) is skipped. Any partial state —
+    # a previous run that died after download, charts, bundle, commit or
+    # push — falls through and retries; every step below is safe to
+    # re-run over its own partial output.
+    state = read_state(paths)
+    if state.get("status") == "complete":
+        log.info("%s already fully processed (state=complete, %s) — skipping cleanly",
+                 paths["month"], state.get("updated_at", "?"))
         return
+    partial = [name for name in ("csv_gz", "db", "findings", "metrics")
+               if paths[name].exists()]
+    if state or partial:
+        log.warning("retrying %s: previous state=%r, partial artifacts=%s — "
+                    "re-running pipeline (steps overwrite their own output)",
+                    paths["month"], state.get("status"), partial)
+    write_state(paths, "in_progress", log)
+    try:
+        _run_pipeline(paths, release, args.dry_run, log)
+    except SystemExit as e:
+        write_state(paths, "failed", log, error=f"exit code {e.code}")
+        log.error("refresh for %s FAILED (exit %s) — state=failed, "
+                  "next run will retry", paths["month"], e.code)
+        raise
+    except Exception as e:
+        write_state(paths, "failed", log, error=f"{type(e).__name__}: {e}")
+        log.exception("refresh for %s FAILED — state=failed, next run will retry",
+                      paths["month"])
+        sys.exit(1)
+    if args.dry_run:
+        # Push was skipped, so the month is NOT complete: leave the state
+        # retryable so the next real run publishes it.
+        write_state(paths, "in_progress", log)
+        log.info("dry-run finished; %s not marked complete (push skipped)",
+                 paths["month"])
+    else:
+        write_state(paths, "complete", log)
+    log.info("refresh for %s complete in %.1fs", paths["month"], time.time() - t0)
 
-    # 1. download
+
+def _run_pipeline(paths: dict, release: str, dry_run: bool,
+                  log: logging.Logger) -> None:
+    # 1. download (reuses a valid file from a partial run)
     t = time.time()
     download_release(release, paths["csv_gz"], log)
     log.info("download step took %.1fs", time.time() - t)
@@ -846,15 +997,22 @@ def main() -> None:
     write_report(paths, metrics, prev, log)
     log.info("metrics+report took %.1fs", time.time() - t)
 
-    # 4. README + git (README skipped in dry-run)
-    if not args.dry_run:
+    # 4. dashboard bundle — makes the live app show the new snapshot
+    #    (app discovers months from the bundle; no app edit needed)
+    t = time.time()
+    rebuild_dashboard_bundle(paths, log)
+    log.info("dashboard bundle step took %.1fs", time.time() - t)
+
+    # 5. README + git (README skipped in dry-run)
+    if not dry_run:
         update_readme(paths, metrics, log)
     else:
         log.info("dry-run: skipping README write")
     git_commit(paths, log)
 
-    # 5. GitHub push (skipped in dry-run)
-    if args.dry_run:
+    # 6. GitHub push (skipped in dry-run). metrics JSON is local-only
+    #    (gitignored, read only by previous_metrics) — not pushed.
+    if dry_run:
         log.info("dry-run: skipping GitHub push")
     else:
         t = time.time()
@@ -863,17 +1021,20 @@ def main() -> None:
             f"sql/{paths['setup_sql'].name}": paths["setup_sql"],
             f"docs/{paths['query_output'].name}": paths["query_output"],
             f"docs/{paths['findings'].name}": paths["findings"],
-            f"docs/{paths['metrics'].name}": paths["metrics"],
             "README.md": ROOT / "README.md",
+            "CHANGELOG.md": ROOT / "CHANGELOG.md",
+            "dashboard/app.py": ROOT / "dashboard" / "app.py",
+            "dashboard/data/market_summary.db":
+                ROOT / "dashboard" / "data" / "market_summary.db",
             "scripts/refresh_month.py": SCRIPTS / "refresh_month.py",
             "scripts/refresh_month.md": SCRIPTS / "refresh_month.md",
+            "scripts/build_dashboard_bundle.py":
+                SCRIPTS / "build_dashboard_bundle.py",
             **{f"docs/charts/{paths['month']}/{p.name}": p
                for p in sorted(paths["charts_dir"].glob("*.png"))},
         }
         sha = gh.push_files(files, f"Add {paths['label']} snapshot analysis (automated refresh)", log)
         log.info("GitHub push took %.1fs, commit %s", time.time() - t, sha)
-
-    log.info("refresh for %s complete in %.1fs", paths["month"], time.time() - t0)
 
 
 if __name__ == "__main__":

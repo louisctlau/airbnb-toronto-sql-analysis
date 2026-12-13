@@ -4,7 +4,7 @@ Keeps the Toronto Airbnb SQL project current without manual work. Once a month
 it detects the newest Inside Airbnb Toronto release and, if it hasn't been
 processed yet, runs the whole pipeline end to end: download → SQLite build →
 exploration + analysis queries → 6 charts → auto-generated findings report →
-README update → local git commit → GitHub push.
+dashboard bundle rebuild → README update → local git commit → GitHub push.
 
 ## What it does, step by step
 
@@ -14,8 +14,12 @@ README update → local git commit → GitHub push.
    previous months. First 2xx wins. If nothing is found the script logs
    "no release available" and **exits 0** (not an error — releases simply
    aren't published yet).
-2. **Idempotency.** Skips cleanly if `data/listings-<month>.csv.gz` or
-   `docs/findings-<month>.md` already exists — re-running is always safe.
+2. **Retryable state.** `logs/refresh-<month>.state.json` records
+   `in_progress` / `failed` / `complete`. Only `complete` (written after a
+   successful GitHub push) skips a month. Any partial state — a run that
+   died after download, charts, bundle rebuild, commit or push — is
+   retried on the next invocation, and failures exit non-zero with the
+   state left at `failed`. A failed run never stalls silently.
 3. **Download + validation.** Downloads with one retry. Validates gzip
    integrity and requires the CSV header to match the known 90-column
    snapshot header byte-for-byte (a schema change stops the run instead of
@@ -33,11 +37,17 @@ README update → local git commit → GitHub push.
    diffs on the next run), and writes `docs/findings-<month>.md` with a
    **"auto-generated draft"** banner. Numbers are real; prose is a skeleton
    for a human pass.
-7. **README.** Appends the month's row to the *Monthly snapshots* table and
+7. **Dashboard bundle.** Rebuilds `dashboard/data/market_summary.db` via
+   `scripts/build_dashboard_bundle.py` (snapshots discovered from
+   `data/airbnb_toronto_YYYY_MM.db`; bundle written atomically) and
+   verifies the new month is in `monthly_kpis`. The dashboard app
+   discovers its month list from the bundle, so the live app shows the
+   new snapshot with no manual app edit.
+8. **README.** Appends the month's row to the *Monthly snapshots* table and
    adds the new files to the project-structure listing. Skipped with
    `--dry-run`.
-8. **Local git commit** (`git add` + `git commit`; no-op if nothing changed).
-9. **GitHub push.** One commit via the GitHub REST API: blobs → tree →
+9. **Local git commit** (`git add` + `git commit`; no-op if nothing changed).
+10. **GitHub push.** One commit via the GitHub REST API: blobs → tree →
    commit → `PATCH /git/refs/heads/main`, then verifies the remote tree
    contains every pushed path. Skipped with `--dry-run`.
 
@@ -51,7 +61,7 @@ the August 2026 database and would need a separate, heavier job.
 # normal monthly run
 python3 scripts/refresh_month.py
 
-# test idempotency for an already-processed month
+# dry-run a month end to end without publishing (state stays retryable)
 python3 scripts/refresh_month.py --month 2026-09 --dry-run
 
 # full test without publishing anything
@@ -82,7 +92,8 @@ Run logs land in `logs/refresh-<YYYY-MM>.log` (gitignored).
 | Header mismatch, exit 1 | Inside Airbnb changed the listings schema | Inspect the new header, adapt the setup SQL template manually, re-run. |
 | sqlite3 error, exit 1 | Query vs schema mismatch or disk full | Read the tail of the log (`logs/refresh-*.log`), fix, re-run (idempotent — but delete a partial `.db` first if the build failed mid-import). |
 | GitHub API 403/409 on push | Rate limit or ref race | Re-run; pushes are idempotent. If a 401/403 persists, check `custom.github` via the github skill. |
-| Partial month processed | Run died after download but before report | Safe to re-run: it skips already-present files, or remove `docs/findings-<month>.md` to regenerate the report. |
+| Partial month processed | Run died mid-pipeline (state file says `failed`/`in_progress`) | Just re-run: partial artifacts are overwritten, a valid download is reused, a corrupt one re-downloaded. No manual cleanup. |
+| Run exits 1 at git commit | e.g. an ignored path reached `git add` | Fixed Dec 2026: `docs/metrics-<month>.json` is local-only (gitignored, read only for report diffs) and is no longer added/pushed; ignored paths are filtered defensively. |
 
 ## Known quirk: GitHub push over HTTPS does not work
 

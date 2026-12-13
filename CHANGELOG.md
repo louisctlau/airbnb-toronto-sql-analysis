@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-12-12
+
+- Refresh pipeline hardened ahead of the December quarterly drop. The
+  local git commit no longer dies on the gitignored
+  `docs/metrics-<month>.json` (local-only; read only for report diffs —
+  dropped from the commit and push lists, ignored paths filtered
+  defensively). A state file (`logs/refresh-<month>.state.json`) now
+  distinguishes complete months (skip) from partial/failed runs
+  (retried on the next invocation, failures exit non-zero) — previously
+  any partial artifact made every later run exit 0 silently, so a
+  failed December refresh would never have retried.
+- The refresh now rebuilds the dashboard bundle
+  (`dashboard/data/market_summary.db`, written atomically) and pushes it
+  with `dashboard/app.py`; both the bundle builder and the app discover
+  snapshot months instead of using hardcoded lists, so the live
+  dashboard shows a new snapshot with no manual multi-file edit.
+  September 2026 headline numbers unchanged (22,050 listings;
+  entire-home median $230; private-room median $81; overall median
+  $161). Occupancy framing unchanged: calendar unavailability is an
+  upper bound on occupancy.
+
 ## 2026-11-23
 
 - New "Registered vs listed" dashboard page (sidebar): the City of Toronto

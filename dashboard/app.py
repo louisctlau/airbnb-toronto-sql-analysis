@@ -8,6 +8,7 @@ exists (built by scripts/build_dashboard_bundle.py): in that "bundle mode"
 every tab works identically off the small committed bundle, no full
 databases or secrets needed. See dashboard/README.md.
 """
+import re
 import sqlite3
 from datetime import date
 from pathlib import Path
@@ -24,30 +25,50 @@ BASE = Path(__file__).resolve().parent
 BUNDLE_DB = BASE / "data" / "market_summary.db"
 BUNDLE = BUNDLE_DB.exists()
 
-if BUNDLE:
-    # Bundle mode: one self-contained db for every month.
-    MONTHS = {
-        "June 2026": str(BUNDLE_DB),
-        "July 2026": str(BUNDLE_DB),
-        "August 2026": str(BUNDLE_DB),
-        "September 2026": str(BUNDLE_DB),
-    }
-    MONTH_CODES = {
-        "June 2026": "2026-06",
-        "July 2026": "2026-07",
-        "August 2026": "2026-08",
-        "September 2026": "2026-09",
-    }
-else:
-    # Local dev: the full per-month databases.
-    DATA_DIR = BASE.parent / "data"
-    MONTHS = {
-        "June 2026": str(DATA_DIR / "airbnb_toronto.db"),
-        "July 2026": str(DATA_DIR / "airbnb_toronto_2026_07.db"),
-        "August 2026": str(DATA_DIR / "airbnb_toronto_2026_08.db"),
-        "September 2026": str(DATA_DIR / "airbnb_toronto_2026_09.db"),
-    }
-    MONTH_CODES = {}
+MONTH_NAMES = ["January", "February", "March", "April", "May", "June",
+               "July", "August", "September", "October", "November",
+               "December"]
+
+
+def _label(code: str) -> str:
+    """'2026-09' -> 'September 2026'."""
+    y, m = code.split("-")
+    return f"{MONTH_NAMES[int(m) - 1]} {y}"
+
+
+def _discover_months() -> tuple[dict, dict]:
+    """(MONTHS label->db path, MONTH_CODES label->'YYYY-MM'), chronological.
+
+    Months are discovered, not hardcoded, so a refresh that rebuilds the
+    bundle (or drops a new per-month db in ../data) registers the new
+    snapshot with no app edit. Bundle mode reads the month codes from
+    monthly_kpis; local mode parses ../data/airbnb_toronto_YYYY_MM.db
+    filenames (the legacy airbnb_toronto.db is the June 2026 snapshot).
+    """
+    if BUNDLE:
+        conn = sqlite3.connect(f"file:{BUNDLE_DB}?mode=ro", uri=True)
+        try:
+            codes = [r[0] for r in conn.execute(
+                "SELECT month FROM monthly_kpis ORDER BY month")]
+        finally:
+            conn.close()
+        months = {_label(c): str(BUNDLE_DB) for c in codes}
+        return months, {_label(c): c for c in codes}
+    data_dir = BASE.parent / "data"
+    found = {}
+    legacy = data_dir / "airbnb_toronto.db"
+    if legacy.exists():
+        found["2026-06"] = legacy
+    for db in sorted(data_dir.glob("airbnb_toronto_*.db")):
+        m = re.fullmatch(r"airbnb_toronto_(\d{4})_(\d{2})\.db", db.name)
+        if m:
+            found[f"{m.group(1)}-{m.group(2)}"] = db
+    codes = sorted(found)
+    return ({_label(c): str(found[c]) for c in codes},
+            {_label(c): c for c in codes})
+
+
+MONTHS, MONTH_CODES = _discover_months()
 
 st.set_page_config(
     page_title="Toronto Airbnb — SQL Analysis Dashboard",
@@ -389,7 +410,7 @@ def neighbourhood_list(view: str) -> list:
 # Added Oct 2026: what-changed panel, estimated upper-bound revenue,
 # professionalization trend, forward availability, neighbourhood comparator.
 # ----------------------------------------------------------------------------
-MONTH_ORDER = ["June 2026", "July 2026", "August 2026", "September 2026"]
+MONTH_ORDER = list(MONTHS)  # discovered chronologically; see _discover_months
 LATEST, PRIOR = MONTH_ORDER[-1], MONTH_ORDER[-2]
 
 
@@ -731,9 +752,8 @@ st.sidebar.title("🏙️ Toronto Airbnb")
 st.sidebar.caption("SQL portfolio dashboard · Inside Airbnb data")
 view = st.sidebar.selectbox(
     "Snapshot",
-    ["June 2026", "July 2026", "August 2026", "September 2026", "Trends (all months)",
-     "Registered vs listed"],
-    index=3,
+    MONTH_ORDER + ["Trends (all months)", "Registered vs listed"],
+    index=len(MONTH_ORDER) - 1,  # default to the latest snapshot
 )
 
 st.sidebar.markdown("---")
@@ -1053,7 +1073,7 @@ with tab_over:
 
     st.subheader("Month-over-month headline metrics")
     df = all_kpis()
-    order = ["June 2026", "July 2026", "August 2026", "September 2026"]
+    order = MONTH_ORDER
     df["month"] = pd.Categorical(df["month"], categories=order, ordered=True)
     df = df.sort_values("month")
     melted = df.melt(id_vars="month", value_vars=["entire_med", "private_med"])
