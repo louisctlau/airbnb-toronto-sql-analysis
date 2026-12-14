@@ -71,7 +71,7 @@ def toronto_today() -> date:
 
 
 class ReleaseCheckError(RuntimeError):
-    """Release detection could not be completed (403/network/5xx).
+    """Release detection could not be completed (network/5xx/WAF).
 
     Distinct from "no release published": callers must surface this
     (non-zero exit) rather than treating it as a silent no-op.
@@ -102,13 +102,30 @@ def setup_logging(month: str) -> logging.Logger:
 # --------------------------------------------------------------------------
 # 1. release detection + download
 # --------------------------------------------------------------------------
+def _s3_error_code(exc: urllib.error.HTTPError) -> str | None:
+    """The <Code> from an S3 XML error body, or None if there isn't one."""
+    try:
+        body = exc.read(4096).decode("utf-8", errors="ignore")
+    except Exception:
+        return None
+    m = re.search(r"<Code>([^<]+)</Code>", body)
+    return m.group(1) if m else None
+
+
 def url_status(url: str) -> str:
-    """'found' (2xx), 'missing' (404), or 'error' (couldn't check).
+    """'found' (2xx), 'missing' (404 / S3 missing-key 403), or 'error'.
 
     Tries HEAD, falls back to a 1-byte range GET when HEAD is refused
-    or fails. A 403 is NOT "missing" — it usually means a WAF/bot gate
-    answered instead of the file server, so the release may well exist;
-    only a clean 404 proves absence.
+    or fails. Inside Airbnb's S3 host has no ListBucket permission, so
+    a missing key returns 403 with an S3 XML body (<Code>AccessDenied
+    </Code>, Server: AmazonS3) instead of 404 — verified live
+    2026-12-14: 2026-12-01 returns 200, every absent date returns that
+    403. That specific response counts as "missing"; any other 403
+    (e.g. a WAF/bot gate answering HTML) stays "error", because then
+    the release may well exist. A bucket-wide access failure would
+    also produce AccessDenied everywhere — detect_release guards that
+    case with a known-release control probe before concluding
+    "nothing new".
     """
     last_error = None
     for method in ("HEAD", "GET"):
@@ -123,10 +140,29 @@ def url_status(url: str) -> str:
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return "missing"
+            if e.code == 403 and method == "GET":
+                # HEAD carries no body; only the GET can show whether
+                # this is S3's missing-key answer or a gate's refusal.
+                code = _s3_error_code(e)
+                server = e.headers.get("Server") if e.headers else None
+                if code == "NoSuchKey":
+                    return "missing"
+                if code == "AccessDenied" and server == "AmazonS3":
+                    return "missing"
             last_error = f"HTTP {e.code}"
         except Exception as e:  # DNS, TLS, timeout, reset, ...
             last_error = f"{type(e).__name__}: {e}"
     return "error"
+
+
+def _known_latest_release() -> str | None:
+    """Last release a previous run confirmed, from the status stamp."""
+    try:
+        rel = json.loads(REFRESH_STATUS.read_text(encoding="utf-8")).get(
+            "latest_release")
+    except Exception:
+        return None
+    return rel if rel and re.fullmatch(r"\d{4}-\d{2}-\d{2}", rel) else None
 
 
 def url_exists(url: str) -> bool:
@@ -140,10 +176,13 @@ def detect_release(target: str | None, log: logging.Logger) -> str | None:
     Without --month: probe the current month, then the two previous
     months, every day of each (most likely days first, future days
     skipped). With --month: probe only that month.
-    Returns None only when every probe cleanly 404s (no release
-    published — not an error). Raises ReleaseCheckError when probes
-    fail (403/network/5xx) in a way that could hide a newer release:
-    "couldn't check" must never masquerade as "nothing new".
+    Returns None only when every probe cleanly reports missing (404
+    or S3's missing-key 403 — no release published, not an error) AND
+    a control probe of the last known release still succeeds, so a
+    bucket-wide access failure can't masquerade as absence. Raises
+    ReleaseCheckError when probes fail (network/5xx/WAF) in a way
+    that could hide a newer release: "couldn't check" must never
+    masquerade as "nothing new".
     """
     today = toronto_today()
     if target:
@@ -191,14 +230,35 @@ def detect_release(target: str | None, log: logging.Logger) -> str | None:
             f"{len(errors)} release probe(s) failed "
             f"({'; '.join(errors[:5])}) and no release was found — "
             "treating as a failed check, not 'no new release'")
+    # Every probe said "missing" — but S3 missing-key 403s are
+    # indistinguishable from a bucket-wide access failure, so verify
+    # host access against a release a previous run confirmed exists
+    # before concluding there is genuinely nothing new.
+    control = _known_latest_release()
+    if control:
+        status = url_status(f"{IA_BASE}/{control}/data/listings.csv.gz")
+        if status != "found":
+            raise ReleaseCheckError(
+                f"no release found and known release {control} probe "
+                f"returned {status!r} — host access may be broken; "
+                "treating as a failed check, not 'no new release'")
+        log.info("host access verified against known release %s", control)
     log.info("no new release published yet — nothing to do")
     return None
 
 
 def write_refresh_status(result: str, release: str | None,
                          log: logging.Logger) -> None:
-    """Stamp dashboard/data/refresh_status.json (Toronto date)."""
+    """Stamp dashboard/data/refresh_status.json (Toronto date).
+
+    A no-new-release stamp keeps the previously confirmed
+    latest_release: it is the control probe detect_release uses to
+    tell "nothing new" apart from a host access failure, and the
+    sidebar's release date should not blank out between drops.
+    """
     REFRESH_STATUS.parent.mkdir(parents=True, exist_ok=True)
+    if release is None:
+        release = _known_latest_release()
     payload = {
         "last_checked": toronto_today().isoformat(),
         "latest_release": release,

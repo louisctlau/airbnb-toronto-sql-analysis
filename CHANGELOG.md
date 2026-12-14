@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-14
+
+- Refresh release detection: Inside Airbnb's S3 host returns 403
+  (`AccessDenied` XML, no ListBucket permission) for missing keys,
+  not 404 — verified live (2026-12-01 release returns 200, absent
+  dates return that 403). `url_status()` now counts that specific
+  S3 response (and `NoSuchKey`) as "missing", while other 403s
+  (WAF/bot gate) stay errors. Without this, the first no-release
+  month after the December drop would have failed the check loudly
+  every month until the next quarterly release. A known-release
+  control probe guards the all-missing case so a bucket-wide access
+  failure still surfaces as a failed check instead of "nothing new",
+  and no-new-release status stamps now preserve `latest_release`
+  (the control) instead of blanking it.
+
 ## 2026-12-12 (Tier 3)
 
 - Denominator labels made explicit everywhere: Superhost share is of

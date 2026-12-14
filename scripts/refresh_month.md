@@ -13,11 +13,19 @@ dashboard bundle rebuild → README update → local git commit → GitHub push.
    for **every day** of the current month (most likely mid-month days
    first, future days skipped), then the two previous months — a
    quarterly drop dated outside the old 12–18 window is no longer
-   invisible. First 2xx wins. Only a clean 404 counts as "not there":
-   if probes fail with 403/network/5xx in a way that could hide a newer
+   invisible. First 2xx wins. "Not there" is a clean 404 or S3's
+   missing-key answer — Inside Airbnb's bucket grants no ListBucket
+   permission, so absent keys return **403 with an S3 XML body**
+   (`<Code>AccessDenied</Code>`, `Server: AmazonS3`), verified live
+   2026-12-14; that specific response counts as missing, while any
+   other 403 (e.g. a WAF answering HTML) does not. If probes fail
+   with network/5xx/WAF errors in a way that could hide a newer
    release, the run logs "release check FAILED" and **exits 1** —
    "couldn't check" never masquerades as "nothing new". If every probe
-   cleanly 404s the script logs "no release available" and **exits 0**.
+   cleanly reports missing, a control probe re-checks the last known
+   release from `refresh_status.json` first (a bucket-wide access
+   failure would otherwise look identical to absence); only then
+   does the script log "no release available" and **exit 0**.
    Every successful check stamps `dashboard/data/refresh_status.json`
    (Toronto date) and pushes it — alone on no-new-release runs, with
    the bundle otherwise — so the dashboard sidebar's last-checked line
@@ -97,7 +105,7 @@ Run logs land in `logs/refresh-<YYYY-MM>.log` (gitignored).
 | Symptom | Cause | Fix |
 |---|---|---|
 | "no release available", exit 0 | Inside Airbnb hasn't published this month's release | Wait; the next run will pick it up. |
-| "release check FAILED", exit 1 | Probes got 403/network/5xx instead of clean 404s — detection couldn't be completed | Check connectivity / Inside Airbnb availability, then re-run. The sidebar keeps showing the last *successful* check until a run completes. |
+| "release check FAILED", exit 1 | Probes got network/5xx/WAF errors instead of clean missing answers, or the known-release control probe failed — detection couldn't be completed | Check connectivity / Inside Airbnb availability, then re-run. The sidebar keeps showing the last *successful* check until a run completes. |
 | Header mismatch, exit 1 | Inside Airbnb changed the listings schema | Inspect the new header, adapt the setup SQL template manually, re-run. |
 | sqlite3 error, exit 1 | Query vs schema mismatch or disk full | Read the tail of the log (`logs/refresh-*.log`), fix, re-run (idempotent — but delete a partial `.db` first if the build failed mid-import). |
 | GitHub API 403/409 on push | Rate limit or ref race | Re-run; pushes are idempotent. If a 401/403 persists, check `custom.github` via the github skill. |
